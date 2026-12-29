@@ -1,0 +1,147 @@
+namespace blood_ledger
+
+/// Exact 128-bit unsigned integer with checked arithmetic, ordering,
+/// little-endian wire serialization, and exact base-10 formatting.
+/// Zero ambient capabilities; zero floating-point operations.
+@derive(Copy, Eq, Ord, Hash)
+pub struct U128 {
+    pub hi: u64
+    pub lo: u64
+}
+
+pub const U128_ZERO: U128 = U128 { hi: 0, lo: 0 }
+pub const U128_ONE: U128 = U128 { hi: 0, lo: 1 }
+pub const U128_MAX: U128 = U128 { hi: std.u64.MAX, lo: std.u64.MAX }
+
+pub fn U128.zero() -> U128 {
+    U128_ZERO
+}
+
+pub fn U128.from_u64(v: u64) -> U128 {
+    U128 { hi: 0, lo: v }
+}
+
+pub fn U128.from_parts(hi: u64, lo: u64) -> U128 {
+    U128 { hi, lo }
+}
+
+pub fn U128.is_zero(v: U128) -> bool {
+    v.hi == 0 && v.lo == 0
+}
+
+pub fn U128.checked_add(a: U128, b: U128) -> U128 fails { Error } {
+    let lo: u64 = a.lo.wrapping_add(b.lo)
+    let carry: u64 = if lo < a.lo { 1 } else { 0 }
+    let hi_mid: u64 = a.hi.wrapping_add(b.hi)
+    if hi_mid < a.hi {
+        fail Error.Overflow
+    }
+    let hi: u64 = hi_mid.wrapping_add(carry)
+    if hi < hi_mid {
+        fail Error.Overflow
+    }
+    U128 { hi, lo }
+}
+
+pub fn U128.checked_sub(a: U128, b: U128) -> U128 fails { Error } {
+    if a < b {
+        fail Error.Underflow
+    }
+    let borrow: u64 = if a.lo < b.lo { 1 } else { 0 }
+    let lo: u64 = a.lo.wrapping_sub(b.lo)
+    let hi: u64 = a.hi.wrapping_sub(b.hi).wrapping_sub(borrow)
+    U128 { hi, lo }
+}
+
+pub fn U128.saturating_sub(a: U128, b: U128) -> U128 {
+    if a <= b {
+        U128_ZERO
+    } else {
+        let borrow: u64 = if a.lo < b.lo { 1 } else { 0 }
+        let lo: u64 = a.lo.wrapping_sub(b.lo)
+        let hi: u64 = a.hi.wrapping_sub(b.hi).wrapping_sub(borrow)
+        U128 { hi, lo }
+    }
+}
+
+pub fn U128.min(a: U128, b: U128) -> U128 {
+    if a <= b { a } else { b }
+}
+
+pub fn U128.write_le_into(v: U128, mut out: std.bytes.Bytes) {
+    out.push_u64_le(v.lo)
+    out.push_u64_le(v.hi)
+}
+
+pub fn U128.read_le(data: [u8], offset: u64) -> U128 fails { Error } {
+    if offset + 16 > data.len() {
+        fail Error.TruncatedWalFrame
+    }
+    let lo: u64 = load_u64_le(data, offset)
+    let hi: u64 = load_u64_le(data, offset + 8)
+    U128 { hi, lo }
+}
+
+priv fn load_u64_le(data: [u8], at: u64) -> u64 {
+    let b0: u64 = data[at].to_u64()
+    let b1: u64 = data[at + 1].to_u64() << 8
+    let b2: u64 = data[at + 2].to_u64() << 16
+    let b3: u64 = data[at + 3].to_u64() << 24
+    let b4: u64 = data[at + 4].to_u64() << 32
+    let b5: u64 = data[at + 5].to_u64() << 40
+    let b6: u64 = data[at + 6].to_u64() << 48
+    let b7: u64 = data[at + 7].to_u64() << 56
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}
+
+/// Divides a 128-bit value by a small u64 divisor (`d > 0`), returning `(quotient, remainder)`.
+priv fn divmod_u64(v: U128, d: u64) -> (U128, u64) {
+    let q_hi: u64 = v.hi / d
+    let r_hi: u64 = v.hi % d
+    // Long-divide (r_hi * 2^64 + v.lo) by d bit-by-bit in 64 steps (overflow-free for d <= 10^9).
+    let rem: u64 = r_hi
+    let q_lo: u64 = 0
+    for i in 0..64 {
+        let shift: u64 = 63 - i
+        let bit: u64 = (v.lo >> shift) & 1
+        rem = (rem << 1) | bit
+        if rem >= d {
+            rem -= d
+            q_lo |= 1u64 << shift
+        }
+    }
+    (U128 { hi: q_hi, lo: q_lo }, rem)
+}
+
+impl std.Show for U128 {
+    pub fn show(v: U128, mut out: str) {
+        if v.hi == 0 {
+            std.text.push_u64(mut out, v.lo)
+            return
+        }
+        // Extract base-10^9 limbs from least-significant to most-significant.
+        let limbs: Vec<u64> = []
+        let cur: U128 = v
+        while !cur.is_zero() {
+            let (q, rem) = divmod_u64(cur, 1_000_000_000)
+            limbs.push(rem)
+            cur = q
+        }
+        let idx: u64 = limbs.len()
+        while idx > 0 {
+            idx -= 1
+            let limb: u64 = limbs[idx]
+            if idx + 1 == limbs.len() {
+                std.text.push_u64(mut out, limb)
+            } else {
+                // Zero-pad to 9 decimal digits.
+                let div: u64 = 100_000_000
+                while div > 0 {
+                    let digit: u64 = (limb / div) % 10
+                    std.text.push_u64(mut out, digit)
+                    div /= 10
+                }
+            }
+        }
+    }
+}

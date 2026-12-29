@@ -1,0 +1,435 @@
+namespace blood_ledger
+
+test "u128 checked arithmetic, ordering, and exact decimal show" {
+    let a: U128 = U128.from_parts(0, std.u64.MAX)
+    let b: U128 = U128.from_u64(1)
+    let sum: U128 = U128.checked_add(a, b)?
+    assert sum == U128.from_parts(1, 0)
+    assert "${sum}" == "18446744073709551616"
+    assert "${U128_MAX}" == "340282366920938463463374607431768211455"
+    assert "${U128_ZERO}" == "0"
+
+    let diff: U128 = U128.checked_sub(sum, b)?
+    assert diff == a
+
+    let ov: Result<U128, Error> = try U128.checked_add(U128_MAX, U128_ONE)
+    assert ov == .Err(Error.Overflow)
+
+    let uf: Result<U128, Error> = try U128.checked_sub(U128_ZERO, U128_ONE)
+    assert uf == .Err(Error.Underflow)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_u128_and_crc_probe() -> u32 {
+    let a: U128 = U128.from_parts(1, std.u64.MAX)
+    let b: U128 = U128.from_u64(42)
+    let c: U128 = U128.checked_add(a, b) ?? U128_ZERO
+    let d: U128 = U128.saturating_sub(c, b)
+    let ok: u32 = if d == a { 1u32 } else { 0u32 }
+    crc32_ieee(b"123456789") ^ ok
+}
+
+test "crc32 matches IEEE 802.3 golden vectors with zero heap allocations" {
+    // Official IEEE 802.3 CRC-32 check values cross-checked against Python zlib.crc32.
+    assert crc32_ieee(b"123456789") == 0xCBF4_3926u32
+    assert crc32_ieee(b"") == 0x0000_0000u32
+    assert crc32_ieee(b"blood-ledger") == 0xCD36_D28Du32
+    assert zero_alloc_u128_and_crc_probe() == (0xCBF4_3926u32 ^ 1u32)
+}
+
+test "basic double-entry posting, debit guard, and conservation" {
+    let l: Ledger = Ledger.new()
+    let treasury: Account = Account.new(U128.from_u64(1), 840u32, 100u16, AccountFlags.none(), 1)
+    let alice: Account = Account.new(
+        U128.from_u64(2),
+        840u32,
+        200u16,
+        AccountFlags.from_bits(ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS),
+        2,
+    )
+    let bob: Account = Account.new(
+        U128.from_u64(3),
+        840u32,
+        200u16,
+        AccountFlags.from_bits(ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS),
+        3,
+    )
+    l.create_account(treasury)?
+    l.create_account(alice)?
+    l.create_account(bob)?
+
+    // Fund Alice $100.00 (10_000 minor units) from Treasury.
+    l.post_transfer(Transfer.new(U128.from_u64(10), U128.from_u64(1), U128.from_u64(2), U128.from_u64(10_000), 840u32, 1u16, 10))?
+    // Alice pays Bob $35.00.
+    l.post_transfer(Transfer.new(U128.from_u64(11), U128.from_u64(2), U128.from_u64(3), U128.from_u64(3_500), 840u32, 1u16, 11))?
+    // Alice tries to overspend $70.00 (only $65.00 left) -> rejected!
+    let over: Result<(), Error> = try l.post_transfer(Transfer.new(
+        U128.from_u64(12),
+        U128.from_u64(2),
+        U128.from_u64(3),
+        U128.from_u64(7_000),
+        840u32,
+        1u16,
+        12,
+    ))
+    assert over == .Err(Error.ExceedsCredits)
+
+    // Idempotent duplicate replay of transfer 11 succeeds without double-posting.
+    l.post_transfer(Transfer.new(U128.from_u64(11), U128.from_u64(2), U128.from_u64(3), U128.from_u64(3_500), 840u32, 1u16, 11))?
+    // Conflicting duplicate of transfer 11 fails cleanly.
+    let diff_dup: Result<(), Error> = try l.post_transfer(Transfer.new(
+        U128.from_u64(11),
+        U128.from_u64(2),
+        U128.from_u64(3),
+        U128.from_u64(9_999),
+        840u32,
+        1u16,
+        11,
+    ))
+    assert diff_dup == .Err(Error.TransferExistsDiff)
+
+    let a_end: Account = l.get_account(U128.from_u64(2)) ?? fail Error.AccountNotFound
+    assert a_end.credits_posted == U128.from_u64(10_000)
+    assert a_end.debits_posted == U128.from_u64(3_500)
+    assert a_end.available_credit()? == U128.from_u64(6_500)
+
+    let summaries: Vec<LedgerConservation> = l.verify_invariants()?
+    assert summaries.len() == 1
+    assert summaries[0].total_debits_posted == U128.from_u64(13_500)
+    assert summaries[0].total_credits_posted == U128.from_u64(13_500)
+}
+
+test "linked transfer chain rolls back atomically on mid-chain failure" {
+    let l: Ledger = Ledger.new()
+    l.create_account(Account.new(U128.from_u64(1), 1u32, 1u16, AccountFlags.none(), 1))?
+    l.create_account(Account.new(
+        U128.from_u64(2),
+        1u32,
+        1u16,
+        AccountFlags.from_bits(ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS),
+        2,
+    ))?
+    l.create_account(Account.new(
+        U128.from_u64(3),
+        1u32,
+        1u16,
+        AccountFlags.from_bits(ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS),
+        3,
+    ))?
+    l.post_transfer(Transfer.new(U128.from_u64(10), U128.from_u64(1), U128.from_u64(2), U128.from_u64(500), 1u32, 1u16, 10))?
+
+    // Linked chain: leg 0 pays 300 (valid), leg 1 tries to pay 400 (exceeds remaining 200 -> fails).
+    // Entire chain must roll back!
+    let t0: Transfer = Transfer {
+        flags: TransferFlags.from_bits(TRANSFER_FLAG_LINKED),
+        ..Transfer.new(U128.from_u64(20), U128.from_u64(2), U128.from_u64(3), U128.from_u64(300), 1u32, 1u16, 20)
+    }
+    let t1: Transfer = Transfer.new(U128.from_u64(21), U128.from_u64(2), U128.from_u64(3), U128.from_u64(400), 1u32, 1u16, 21)
+    let errs: Vec<BatchError> = l.post_transfers([t0, t1])
+    assert errs.len() == 2
+    assert errs[0] == BatchError { index: 0, error: Error.LinkedEventFailed }
+    assert errs[1] == BatchError { index: 1, error: Error.ExceedsCredits }
+
+    // Account 2 and 3 untouched; transfer 20 not present; timestamp restored.
+    let a2: Account = l.get_account(U128.from_u64(2)) ?? fail Error.AccountNotFound
+    let a3: Account = l.get_account(U128.from_u64(3)) ?? fail Error.AccountNotFound
+    assert a2.debits_posted == U128_ZERO
+    assert a3.credits_posted == U128_ZERO
+    assert l.get_transfer(U128.from_u64(20)).is_none()
+    assert l.last_timestamp() == 10
+    let _ = l.verify_invariants()?
+}
+
+test "two-phase pending holds: partial capture, void, double-post rejection, and timeout expiry" {
+    let l: Ledger = Ledger.new()
+    l.create_account(Account.new(U128.from_u64(1), 1u32, 1u16, AccountFlags.none(), 1))?
+    l.create_account(Account.new(
+        U128.from_u64(2),
+        1u32,
+        1u16,
+        AccountFlags.from_bits(ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS),
+        2,
+    ))?
+    l.post_transfer(Transfer.new(U128.from_u64(10), U128.from_u64(1), U128.from_u64(2), U128.from_u64(1000), 1u32, 1u16, 10))?
+
+    // Hold 600 with timeout 50 at t=20.
+    let hold1: Transfer = Transfer {
+        id: U128.from_u64(20),
+        debit_account_id: U128.from_u64(2),
+        credit_account_id: U128.from_u64(1),
+        amount: U128.from_u64(600),
+        pending_id: U128_ZERO,
+        ledger: 1u32,
+        code: 1u16,
+        flags: TransferFlags.from_bits(TRANSFER_FLAG_PENDING),
+        timeout: 50,
+        timestamp: 20,
+    }
+    l.post_transfer(hold1)?
+    let mid: Account = l.get_account(U128.from_u64(2)) ?? fail Error.AccountNotFound
+    assert mid.available_credit()? == U128.from_u64(400)
+
+    // Partial capture 450 at t=30 -> releases 150 back to available credit!
+    let cap1: Transfer = Transfer {
+        id: U128.from_u64(21),
+        debit_account_id: U128_ZERO,
+        credit_account_id: U128_ZERO,
+        amount: U128.from_u64(450),
+        pending_id: U128.from_u64(20),
+        ledger: 0u32,
+        code: 0u16,
+        flags: TransferFlags.from_bits(TRANSFER_FLAG_POST_PENDING),
+        timeout: 0,
+        timestamp: 30,
+    }
+    l.post_transfer(cap1)?
+    let after_cap: Account = l.get_account(U128.from_u64(2)) ?? fail Error.AccountNotFound
+    assert after_cap.debits_pending == U128_ZERO
+    assert after_cap.debits_posted == U128.from_u64(450)
+    assert after_cap.available_credit()? == U128.from_u64(550)
+
+    // Second post on same pending_id rejected.
+    let dup_cap: Result<(), Error> = try l.post_transfer(Transfer { id: U128.from_u64(22), timestamp: 31, ..cap1 })
+    assert dup_cap == .Err(Error.PendingAlreadyPosted)
+
+    // Expired hold: hold 200 at t=40 with timeout 10; attempt POST at t=51 -> PendingExpired, VOID at t=52 -> OK.
+    let hold2: Transfer = Transfer {
+        id: U128.from_u64(40),
+        debit_account_id: U128.from_u64(2),
+        credit_account_id: U128.from_u64(1),
+        amount: U128.from_u64(200),
+        pending_id: U128_ZERO,
+        ledger: 1u32,
+        code: 1u16,
+        flags: TransferFlags.from_bits(TRANSFER_FLAG_PENDING),
+        timeout: 10,
+        timestamp: 40,
+    }
+    l.post_transfer(hold2)?
+    let late_post: Result<(), Error> = try l.post_transfer(Transfer {
+        id: U128.from_u64(41),
+        debit_account_id: U128_ZERO,
+        credit_account_id: U128_ZERO,
+        amount: U128.from_u64(200),
+        pending_id: U128.from_u64(40),
+        ledger: 0u32,
+        code: 0u16,
+        flags: TransferFlags.from_bits(TRANSFER_FLAG_POST_PENDING),
+        timeout: 0,
+        timestamp: 51,
+    })
+    assert late_post == .Err(Error.PendingExpired)
+
+    l.post_transfer(Transfer {
+        id: U128.from_u64(42),
+        debit_account_id: U128_ZERO,
+        credit_account_id: U128_ZERO,
+        amount: U128_ZERO,
+        pending_id: U128.from_u64(40),
+        ledger: 0u32,
+        code: 0u16,
+        flags: TransferFlags.from_bits(TRANSFER_FLAG_VOID_PENDING),
+        timeout: 0,
+        timestamp: 52,
+    })?
+    let final_a2: Account = l.get_account(U128.from_u64(2)) ?? fail Error.AccountNotFound
+    assert final_a2.debits_pending == U128_ZERO
+    assert final_a2.available_credit()? == U128.from_u64(550)
+    let _ = l.verify_invariants()?
+}
+
+test "wal encode, decode, torn tail recovery, and mid-stream corruption detection" {
+    let wal: std.bytes.Bytes = std.bytes.Bytes.new()
+    let a1: Account = Account.new(U128.from_u64(1), 1u32, 1u16, AccountFlags.none(), 1)
+    let a2: Account = Account.new(U128.from_u64(2), 1u32, 1u16, AccountFlags.none(), 2)
+    let tx: Transfer = Transfer.new(U128.from_u64(10), U128.from_u64(1), U128.from_u64(2), U128.from_u64(999), 1u32, 1u16, 10)
+    encode_account_frame(a1, mut wal)
+    encode_account_frame(a2, mut wal)
+    encode_transfer_frame(tx, mut wal)
+
+    // Strict full scan.
+    let full: ReplayScan = scan_wal(wal, false)?
+    assert full.records.len() == 3
+    assert !full.had_torn_tail
+    assert full.valid_bytes == wal.len()
+
+    // Replay into a fresh ledger and verify exact state.
+    let replayed: Ledger = Ledger.new()
+    replayed.replay_records(full.records)?
+    let got_a2: Account = replayed.get_account(U128.from_u64(2)) ?? fail Error.AccountNotFound
+    assert got_a2.credits_posted == U128.from_u64(999)
+    let _ = replayed.verify_invariants()?
+
+    // Torn tail simulation: chop last 7 bytes off the third frame.
+    let torn_len: u64 = wal.len() - 7
+    let torn_scan: ReplayScan = scan_wal(wal.view_range(0, torn_len), true)?
+    assert torn_scan.had_torn_tail
+    assert torn_scan.records.len() == 2
+
+    // Mid-stream bit-flip corruption MUST fail even when allow_torn_tail is true!
+    let corrupted: std.bytes.Bytes = std.bytes.Bytes.new()
+    corrupted.push_bytes(wal)
+    let mid: [u8] = corrupted.slice_mut(20, 21)
+    mid[0] = mid[0] ^ 0xFFu8
+    let bad: Result<ReplayScan, Error> = try scan_wal(corrupted, true)
+    assert bad == .Err(Error.InvalidWalChecksum)
+}
+
+test "seeded randomized ledger stress preserves strict double-entry conservation" (seed: u64, mut t: std.Tape) {
+    let l: Ledger = Ledger.new()
+    let num_accts: u64 = 8
+    // Account 1 is unrestricted treasury; accounts 2..=8 enforce debits <= credits.
+    l.create_account(Account.new(U128.from_u64(1), 1u32, 1u16, AccountFlags.none(), 1))?
+    for a in 2..=num_accts {
+        l.create_account(Account.new(
+            U128.from_u64(a),
+            1u32,
+            2u16,
+            AccountFlags.from_bits(ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS),
+            a,
+        ))?
+    }
+    let ts: u64 = 100
+    let open_holds: Vec<U128> = []
+    let ops: u64 = 150
+    for _ in 0..ops {
+        ts += 1
+        let kind: u64 = t.pick(5)
+        if kind == 0 || kind == 1 {
+            // Standard transfer (often from treasury or between users).
+            let from_id: u64 = t.pick(num_accts) + 1
+            let to_id: u64 = t.pick(num_accts) + 1
+            let amt: u64 = t.pick(5000) + 1
+            let _ = try l.post_transfer(Transfer.new(
+                U128.from_u64(ts),
+                U128.from_u64(from_id),
+                U128.from_u64(to_id),
+                U128.from_u64(amt),
+                1u32,
+                1u16,
+                ts,
+            ))
+        } else if kind == 2 {
+            // Two-phase pending hold.
+            let from_id: u64 = t.pick(num_accts) + 1
+            let to_id: u64 = t.pick(num_accts) + 1
+            let amt: u64 = t.pick(1000) + 1
+            let hold: Transfer = Transfer {
+                id: U128.from_u64(ts),
+                debit_account_id: U128.from_u64(from_id),
+                credit_account_id: U128.from_u64(to_id),
+                amount: U128.from_u64(amt),
+                pending_id: U128_ZERO,
+                ledger: 1u32,
+                code: 1u16,
+                flags: TransferFlags.from_bits(TRANSFER_FLAG_PENDING),
+                timeout: 20,
+                timestamp: ts,
+            }
+            if (try l.post_transfer(hold)) is .Ok(_) {
+                open_holds.push(U128.from_u64(ts))
+            }
+        } else if kind == 3 && !open_holds.is_empty() {
+            // Partial capture or void an open hold.
+            let idx: u64 = t.pick(open_holds.len())
+            let pid: U128 = open_holds[idx]
+            let do_void: bool = t.pick(2) == 0
+            let cap_amt: u64 = t.pick(500) + 1
+            let resolve_tx: Transfer = Transfer {
+                id: U128.from_u64(ts),
+                debit_account_id: U128_ZERO,
+                credit_account_id: U128_ZERO,
+                amount: if do_void { U128_ZERO } else { U128.from_u64(cap_amt) },
+                pending_id: pid,
+                ledger: 0u32,
+                code: 0u16,
+                flags: TransferFlags.from_bits(if do_void { TRANSFER_FLAG_VOID_PENDING } else { TRANSFER_FLAG_POST_PENDING }),
+                timeout: 0,
+                timestamp: ts,
+            }
+            let _ = try l.post_transfer(resolve_tx)
+        } else {
+            // Linked 2-leg batch (may roll back atomically).
+            let a: u64 = t.pick(num_accts) + 1
+            let b: u64 = t.pick(num_accts) + 1
+            let c: u64 = t.pick(num_accts) + 1
+            let leg1: Transfer = Transfer {
+                flags: TransferFlags.from_bits(TRANSFER_FLAG_LINKED),
+                ..Transfer.new(U128.from_u64(ts), U128.from_u64(a), U128.from_u64(b), U128.from_u64(t.pick(2000) + 1), 1u32, 1u16, ts)
+            }
+            ts += 1
+            let leg2: Transfer = Transfer.new(U128.from_u64(ts), U128.from_u64(b), U128.from_u64(c), U128.from_u64(t.pick(2000) + 1), 1u32, 1u16, ts)
+            let _ = l.post_transfers([leg1, leg2])
+        }
+    }
+    let summaries: Vec<LedgerConservation> = l.verify_invariants()?
+    assert summaries.len() == 1
+    assert summaries[0].total_debits_posted == summaries[0].total_credits_posted
+    assert summaries[0].total_debits_pending == summaries[0].total_credits_pending
+    // Seed parameter is intentionally exercised across --seeds sweeps.
+    assert seed == seed
+}
+
+test "balancing transfers, multi-ledger isolation, closed accounts, and linked account rollback" {
+    let l: Ledger = Ledger.new()
+    // Linked account creation rollback when second account has zero code.
+    let bad_chain: Vec<BatchError> = l.create_accounts([
+        Account.new(U128.from_u64(99), 1u32, 1u16, AccountFlags.from_bits(ACCOUNT_FLAG_LINKED), 1),
+        Account.new(U128.from_u64(100), 1u32, 0u16, AccountFlags.none(), 2),
+    ])
+    assert bad_chain.len() == 2
+    assert bad_chain[0] == BatchError { index: 0, error: Error.LinkedEventFailed }
+    assert bad_chain[1] == BatchError { index: 1, error: Error.ZeroCode }
+    assert l.get_account(U128.from_u64(99)).is_none()
+
+    // Create two currencies: USD (840) and AUD (036) plus a closed account.
+    l.create_account(Account.new(U128.from_u64(1), 840u32, 1u16, AccountFlags.none(), 1))?
+    l.create_account(Account.new(
+        U128.from_u64(2),
+        840u32,
+        2u16,
+        AccountFlags.from_bits(ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS),
+        2,
+    ))?
+    l.create_account(Account.new(U128.from_u64(3), 36u32, 1u16, AccountFlags.none(), 3))?
+    l.create_account(Account.new(U128.from_u64(4), 840u32, 2u16, AccountFlags.from_bits(ACCOUNT_FLAG_CLOSED), 4))?
+
+    // Cross-ledger transfer rejected.
+    let cross: Result<(), Error> = try l.post_transfer(Transfer.new(
+        U128.from_u64(10),
+        U128.from_u64(1),
+        U128.from_u64(3),
+        U128.from_u64(500),
+        840u32,
+        1u16,
+        10,
+    ))
+    assert cross == .Err(Error.LedgerMismatch)
+
+    // Closed account transfer rejected.
+    let closed_res: Result<(), Error> = try l.post_transfer(Transfer.new(
+        U128.from_u64(11),
+        U128.from_u64(1),
+        U128.from_u64(4),
+        U128.from_u64(500),
+        840u32,
+        1u16,
+        11,
+    ))
+    assert closed_res == .Err(Error.AccountClosed)
+
+    // Fund account 2 with 350, then sweep with BALANCING_DEBIT requesting 1000 -> caps cleanly to 350!
+    l.post_transfer(Transfer.new(U128.from_u64(12), U128.from_u64(1), U128.from_u64(2), U128.from_u64(350), 840u32, 1u16, 12))?
+    let sweep: Transfer = Transfer {
+        flags: TransferFlags.from_bits(TRANSFER_FLAG_BALANCING_DEBIT),
+        ..Transfer.new(U128.from_u64(13), U128.from_u64(2), U128.from_u64(1), U128.from_u64(1000), 840u32, 1u16, 13)
+    }
+    l.post_transfer(sweep)?
+    let recorded: Transfer = l.get_transfer(U128.from_u64(13)) ?? fail Error.AccountNotFound
+    assert recorded.amount == U128.from_u64(350)
+    let a2: Account = l.get_account(U128.from_u64(2)) ?? fail Error.AccountNotFound
+    assert a2.available_credit()? == U128_ZERO
+
+    let summaries: Vec<LedgerConservation> = l.verify_invariants()?
+    assert summaries.len() == 2
+}

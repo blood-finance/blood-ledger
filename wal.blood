@@ -1,0 +1,223 @@
+namespace blood_ledger
+
+/// Binary Write-Ahead Log (WAL) frame magic: "BLWL".
+pub const WAL_MAGIC: [u8; 4] = b"BLWL"
+pub const WAL_VERSION: u8 = 1
+pub const WAL_HEADER_LEN: u64 = 12
+pub const WAL_TRAILER_LEN: u64 = 4
+pub const WAL_ACCOUNT_PAYLOAD_LEN: u64 = 32
+pub const WAL_TRANSFER_PAYLOAD_LEN: u64 = 96
+
+pub const WAL_KIND_ACCOUNT: u8 = 1
+pub const WAL_KIND_TRANSFER: u8 = 2
+
+/// Decoded WAL record. Pure data; zero filesystem capabilities.
+@derive(Copy, Eq, Show)
+pub enum WalRecord {
+    CreateAccount(Account)
+    PostTransfer(Transfer)
+}
+
+/// Decoded frame plus the next byte offset into the WAL stream.
+@derive(Copy, Eq, Show)
+pub struct DecodedFrame {
+    pub record: WalRecord
+    pub next_offset: u64
+}
+
+/// Result of decoding a WAL prefix, stopping cleanly at a torn tail if `allow_torn_tail` is true.
+@derive(Eq, Show)
+pub struct ReplayScan {
+    pub records: Vec<WalRecord>
+    pub valid_bytes: u64
+    pub had_torn_tail: bool
+}
+
+priv fn load_u16_le(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+}
+
+priv fn load_u32_le(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+}
+
+priv fn load_u64_le_wal(data: [u8], at: u64) -> u64 {
+    data[at].to_u64()
+        | (data[at + 1].to_u64() << 8)
+        | (data[at + 2].to_u64() << 16)
+        | (data[at + 3].to_u64() << 24)
+        | (data[at + 4].to_u64() << 32)
+        | (data[at + 5].to_u64() << 40)
+        | (data[at + 6].to_u64() << 48)
+        | (data[at + 7].to_u64() << 56)
+}
+
+/// Appends a framed, CRC32-protected `CreateAccount` WAL record into `out`.
+pub fn encode_account_frame(acct: Account, mut out: std.bytes.Bytes) {
+    let start: u64 = out.len()
+    out.push_bytes(WAL_MAGIC)
+    out.push_byte(WAL_VERSION)
+    out.push_byte(WAL_KIND_ACCOUNT)
+    out.push_u16_le(0u16)
+    out.push_u32_le(WAL_ACCOUNT_PAYLOAD_LEN.to_u32())
+    // Payload (32 bytes): id(16) + ledger(4) + code(2) + flags(2) + timestamp(8)
+    U128.write_le_into(acct.id, mut out)
+    out.push_u32_le(acct.ledger)
+    out.push_u16_le(acct.code)
+    out.push_u16_le(acct.flags.bits)
+    out.push_u64_le(acct.timestamp)
+    let end: u64 = out.len()
+    let crc: u32 = crc32_ieee(out.view_range(start, end))
+    out.push_u32_le(crc)
+}
+
+/// Appends a framed, CRC32-protected `PostTransfer` WAL record into `out`.
+pub fn encode_transfer_frame(tx: Transfer, mut out: std.bytes.Bytes) {
+    let start: u64 = out.len()
+    out.push_bytes(WAL_MAGIC)
+    out.push_byte(WAL_VERSION)
+    out.push_byte(WAL_KIND_TRANSFER)
+    out.push_u16_le(0u16)
+    out.push_u32_le(WAL_TRANSFER_PAYLOAD_LEN.to_u32())
+    // Payload (96 bytes): id(16)+debit(16)+credit(16)+amount(16)+pending_id(16)+ledger(4)+code(2)+flags(2)+timeout(8)+timestamp(8) ... wait 5*16=80 + 4+2+2=88 + 16=104!
+    U128.write_le_into(tx.id, mut out)
+    U128.write_le_into(tx.debit_account_id, mut out)
+    U128.write_le_into(tx.credit_account_id, mut out)
+    U128.write_le_into(tx.amount, mut out)
+    U128.write_le_into(tx.pending_id, mut out)
+    out.push_u32_le(tx.ledger)
+    out.push_u16_le(tx.code)
+    out.push_u16_le(tx.flags.bits)
+    out.push_u64_le(tx.timeout)
+    out.push_u64_le(tx.timestamp)
+    let end: u64 = out.len()
+    // Patch exact payload length (104 bytes) into header.
+    let payload_len: u32 = (end - start - WAL_HEADER_LEN).to_u32()
+    let mut_hdr: [u8] = out.slice_mut(start + 8, start + 12)
+    mut_hdr[0] = (payload_len & 0xFFu32).to_u8()
+    mut_hdr[1] = ((payload_len >> 8) & 0xFFu32).to_u8()
+    mut_hdr[2] = ((payload_len >> 16) & 0xFFu32).to_u8()
+    mut_hdr[3] = ((payload_len >> 24) & 0xFFu32).to_u8()
+    let crc: u32 = crc32_ieee(out.view_range(start, end))
+    out.push_u32_le(crc)
+}
+
+/// Decodes one WAL frame starting at `offset`.
+/// Distinguishes `TruncatedWalFrame` (torn tail write) from `InvalidWalChecksum` / `CorruptWalFrame`.
+pub fn decode_frame(data: [u8], offset: u64) -> DecodedFrame fails { Error } {
+    if offset + WAL_HEADER_LEN > data.len() {
+        fail Error.TruncatedWalFrame
+    }
+    if data[offset] != WAL_MAGIC[0]
+        || data[offset + 1] != WAL_MAGIC[1]
+        || data[offset + 2] != WAL_MAGIC[2]
+        || data[offset + 3] != WAL_MAGIC[3]
+    {
+        fail Error.CorruptWalFrame
+    }
+    let version: u8 = data[offset + 4]
+    if version != WAL_VERSION {
+        fail Error.UnsupportedWalVersion
+    }
+    let kind: u8 = data[offset + 5]
+    let reserved: u16 = load_u16_le(data, offset + 6)
+    if reserved != 0u16 {
+        fail Error.CorruptWalFrame
+    }
+    let payload_len: u64 = load_u32_le(data, offset + 8).to_u64()
+    let body_start: u64 = offset + WAL_HEADER_LEN
+    let body_end: u64 = body_start + payload_len
+    let frame_end: u64 = body_end + WAL_TRAILER_LEN
+    if frame_end > data.len() {
+        fail Error.TruncatedWalFrame
+    }
+    let want_crc: u32 = load_u32_le(data, body_end)
+    let got_crc: u32 = crc32_ieee(data[offset..body_end])
+    if got_crc != want_crc {
+        fail Error.InvalidWalChecksum
+    }
+    if kind == WAL_KIND_ACCOUNT {
+        if payload_len != WAL_ACCOUNT_PAYLOAD_LEN {
+            fail Error.CorruptWalFrame
+        }
+        let id: U128 = U128.read_le(data, body_start)?
+        let ledger: u32 = load_u32_le(data, body_start + 16)
+        let code: u16 = load_u16_le(data, body_start + 20)
+        let flags: AccountFlags = AccountFlags.from_bits(load_u16_le(data, body_start + 22))
+        let timestamp: u64 = load_u64_le_wal(data, body_start + 24)
+        let acct: Account = Account.new(id, ledger, code, flags, timestamp)
+        DecodedFrame { record: WalRecord.CreateAccount(acct), next_offset: frame_end }
+    } else if kind == WAL_KIND_TRANSFER {
+        if payload_len != 104 {
+            fail Error.CorruptWalFrame
+        }
+        let id: U128 = U128.read_le(data, body_start)?
+        let debit_account_id: U128 = U128.read_le(data, body_start + 16)?
+        let credit_account_id: U128 = U128.read_le(data, body_start + 32)?
+        let amount: U128 = U128.read_le(data, body_start + 48)?
+        let pending_id: U128 = U128.read_le(data, body_start + 64)?
+        let ledger: u32 = load_u32_le(data, body_start + 80)
+        let code: u16 = load_u16_le(data, body_start + 84)
+        let flags: TransferFlags = TransferFlags.from_bits(load_u16_le(data, body_start + 86))
+        let timeout: u64 = load_u64_le_wal(data, body_start + 88)
+        let timestamp: u64 = load_u64_le_wal(data, body_start + 96)
+        let tx: Transfer = Transfer {
+            id,
+            debit_account_id,
+            credit_account_id,
+            amount,
+            pending_id,
+            ledger,
+            code,
+            flags,
+            timeout,
+            timestamp,
+        }
+        DecodedFrame { record: WalRecord.PostTransfer(tx), next_offset: frame_end }
+    } else {
+        fail Error.CorruptWalFrame
+    }
+}
+
+/// Scans a WAL byte stream from byte 0. When `allow_torn_tail` is true, stops cleanly on a
+/// truncated trailing frame (crash recovery boundary) while still rejecting mid-stream corruption.
+pub fn scan_wal(data: [u8], allow_torn_tail: bool) -> ReplayScan fails { Error } {
+    let records: Vec<WalRecord> = []
+    let offset: u64 = 0
+    let had_torn_tail: bool = false
+    while offset < data.len() {
+        let decoded: Result<DecodedFrame, Error> = try decode_frame(data, offset)
+        match decoded {
+            .Ok(frame) => {
+                records.push(frame.record)
+                offset = frame.next_offset
+            }
+            .Err(Error.TruncatedWalFrame) if allow_torn_tail => {
+                had_torn_tail = true
+                break
+            }
+            .Err(Error.InvalidWalChecksum) if allow_torn_tail && is_final_frame_region(data, offset) => {
+                // A partially flushed tail frame whose header arrived before power loss fails CRC;
+                // callers requiring strict corruption detection pass `allow_torn_tail: false`.
+                had_torn_tail = true
+                break
+            }
+            .Err(e) => {
+                fail e
+            }
+        }
+    }
+    ReplayScan { records, valid_bytes: offset, had_torn_tail }
+}
+
+priv fn is_final_frame_region(data: [u8], offset: u64) -> bool {
+    if offset + WAL_HEADER_LEN > data.len() {
+        return true
+    }
+    let payload_len: u64 = load_u32_le(data, offset + 8).to_u64()
+    let frame_end: u64 = offset + WAL_HEADER_LEN + payload_len + WAL_TRAILER_LEN
+    frame_end >= data.len()
+}

@@ -1,0 +1,234 @@
+namespace blood_ledger
+
+/// Account behavior bitflags modeled after TigerBeetle's accounting constraints.
+@derive(Copy, Eq, Hash, Show)
+pub struct AccountFlags {
+    pub bits: u16 = 0
+}
+
+pub const ACCOUNT_FLAG_NONE: u16 = 0
+pub const ACCOUNT_FLAG_LINKED: u16 = 1
+pub const ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS: u16 = 2
+pub const ACCOUNT_FLAG_CREDITS_MUST_NOT_EXCEED_DEBITS: u16 = 4
+pub const ACCOUNT_FLAG_CLOSED: u16 = 8
+
+pub fn AccountFlags.none() -> AccountFlags {
+    AccountFlags { bits: 0 }
+}
+
+pub fn AccountFlags.from_bits(bits: u16) -> AccountFlags {
+    AccountFlags { bits }
+}
+
+pub fn AccountFlags.has(f: AccountFlags, mask: u16) -> bool {
+    (f.bits & mask) == mask
+}
+
+pub fn AccountFlags.with_flag(f: AccountFlags, mask: u16) -> AccountFlags {
+    AccountFlags { bits: f.bits | mask }
+}
+
+pub fn AccountFlags.is_linked(f: AccountFlags) -> bool {
+    f.has(ACCOUNT_FLAG_LINKED)
+}
+
+pub fn AccountFlags.debits_must_not_exceed_credits(f: AccountFlags) -> bool {
+    f.has(ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS)
+}
+
+pub fn AccountFlags.credits_must_not_exceed_debits(f: AccountFlags) -> bool {
+    f.has(ACCOUNT_FLAG_CREDITS_MUST_NOT_EXCEED_DEBITS)
+}
+
+pub fn AccountFlags.is_closed(f: AccountFlags) -> bool {
+    f.has(ACCOUNT_FLAG_CLOSED)
+}
+
+/// Transfer execution semantics bitflags.
+@derive(Copy, Eq, Hash, Show)
+pub struct TransferFlags {
+    pub bits: u16 = 0
+}
+
+pub const TRANSFER_FLAG_NONE: u16 = 0
+pub const TRANSFER_FLAG_LINKED: u16 = 1
+pub const TRANSFER_FLAG_PENDING: u16 = 2
+pub const TRANSFER_FLAG_POST_PENDING: u16 = 4
+pub const TRANSFER_FLAG_VOID_PENDING: u16 = 8
+pub const TRANSFER_FLAG_BALANCING_DEBIT: u16 = 16
+pub const TRANSFER_FLAG_BALANCING_CREDIT: u16 = 32
+
+pub fn TransferFlags.none() -> TransferFlags {
+    TransferFlags { bits: 0 }
+}
+
+pub fn TransferFlags.from_bits(bits: u16) -> TransferFlags {
+    TransferFlags { bits }
+}
+
+pub fn TransferFlags.has(f: TransferFlags, mask: u16) -> bool {
+    (f.bits & mask) == mask
+}
+
+pub fn TransferFlags.with_flag(f: TransferFlags, mask: u16) -> TransferFlags {
+    TransferFlags { bits: f.bits | mask }
+}
+
+pub fn TransferFlags.is_linked(f: TransferFlags) -> bool {
+    f.has(TRANSFER_FLAG_LINKED)
+}
+
+pub fn TransferFlags.is_pending(f: TransferFlags) -> bool {
+    f.has(TRANSFER_FLAG_PENDING)
+}
+
+pub fn TransferFlags.is_post_pending(f: TransferFlags) -> bool {
+    f.has(TRANSFER_FLAG_POST_PENDING)
+}
+
+pub fn TransferFlags.is_void_pending(f: TransferFlags) -> bool {
+    f.has(TRANSFER_FLAG_VOID_PENDING)
+}
+
+pub fn TransferFlags.is_balancing_debit(f: TransferFlags) -> bool {
+    f.has(TRANSFER_FLAG_BALANCING_DEBIT)
+}
+
+pub fn TransferFlags.is_balancing_credit(f: TransferFlags) -> bool {
+    f.has(TRANSFER_FLAG_BALANCING_CREDIT)
+}
+
+/// A double-entry account tracking posted and two-phase pending balances in exact u128 minor units.
+@derive(Copy, Eq, Show)
+pub struct Account {
+    pub id: U128
+    pub ledger: u32
+    pub code: u16
+    pub flags: AccountFlags = AccountFlags { bits: 0 }
+    pub debits_pending: U128 = U128_ZERO
+    pub debits_posted: U128 = U128_ZERO
+    pub credits_pending: U128 = U128_ZERO
+    pub credits_posted: U128 = U128_ZERO
+    pub timestamp: u64 = 0
+}
+
+pub fn Account.new(id: U128, ledger: u32, code: u16, flags: AccountFlags, timestamp: u64) -> Account {
+    Account {
+        id,
+        ledger,
+        code,
+        flags,
+        debits_pending: U128_ZERO,
+        debits_posted: U128_ZERO,
+        credits_pending: U128_ZERO,
+        credits_posted: U128_ZERO,
+        timestamp,
+    }
+}
+
+/// Available credit headroom after accounting for both posted and pending debits.
+pub fn Account.available_credit(a: Account) -> U128 fails { Error } {
+    let total_debits: U128 = U128.checked_add(a.debits_posted, a.debits_pending)?
+    U128.saturating_sub(a.credits_posted, total_debits)
+}
+
+/// Available debit headroom after accounting for both posted and pending credits.
+pub fn Account.available_debit(a: Account) -> U128 fails { Error } {
+    let total_credits: U128 = U128.checked_add(a.credits_posted, a.credits_pending)?
+    U128.saturating_sub(a.debits_posted, total_credits)
+}
+
+/// An immutable double-entry transfer between two distinct accounts on the same ledger.
+@derive(Copy, Eq, Show)
+pub struct Transfer {
+    pub id: U128
+    pub debit_account_id: U128
+    pub credit_account_id: U128
+    pub amount: U128
+    pub pending_id: U128 = U128_ZERO
+    pub ledger: u32
+    pub code: u16
+    pub flags: TransferFlags = TransferFlags { bits: 0 }
+    pub timeout: u64 = 0
+    pub timestamp: u64 = 0
+}
+
+pub fn Transfer.new(
+    id: U128,
+    debit_account_id: U128,
+    credit_account_id: U128,
+    amount: U128,
+    ledger: u32,
+    code: u16,
+    timestamp: u64,
+) -> Transfer {
+    Transfer {
+        id,
+        debit_account_id,
+        credit_account_id,
+        amount,
+        pending_id: U128_ZERO,
+        ledger,
+        code,
+        flags: TransferFlags.none(),
+        timeout: 0,
+        timestamp,
+    }
+}
+
+/// Lifecycle state of a two-phase pending transfer.
+@derive(Copy, Eq, Show)
+pub enum PendingStatus {
+    Open
+    Posted
+    Voided
+}
+
+/// Per-ledger double-entry conservation summary returned by `Ledger.verify_invariants`.
+@derive(Copy, Eq, Show)
+pub struct LedgerConservation {
+    pub ledger: u32
+    pub account_count: u64
+    pub total_debits_posted: U128
+    pub total_credits_posted: U128
+    pub total_debits_pending: U128
+    pub total_credits_pending: U128
+}
+
+/// Recoverable domain and WAL errors.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    ZeroId
+    ZeroLedger
+    ZeroCode
+    AccountExistsDiff
+    AccountNotFound
+    AccountsMustBeDifferent
+    LedgerMismatch
+    AccountClosed
+    ExceedsCredits
+    ExceedsDebits
+    Overflow
+    Underflow
+    TransferExistsDiff
+    PendingNotFound
+    PendingNotPending
+    PendingAlreadyPosted
+    PendingAlreadyVoided
+    PendingExpired
+    PendingAmountExceeded
+    PendingAccountMismatch
+    PendingLedgerMismatch
+    PendingCodeMismatch
+    InvalidFlags
+    InvalidTimeout
+    LinkedEventFailed
+    LinkedEventChainOpen
+    TimestampMustAdvance
+    InitialBalancesMustBeZero
+    ConservationViolation
+    CorruptWalFrame
+    InvalidWalChecksum
+    TruncatedWalFrame
+    UnsupportedWalVersion
+}

@@ -1,0 +1,121 @@
+namespace blood_ledger
+
+/// Benchmarks posting 100-transfer batches into a fresh ledger (100 transfers per `b.step()`).
+pub fn bench_post_batch_100(mut b: std.perf.Bencher) -> u64 {
+    let total_posted: u64 = 0
+    while b.step() {
+        let l: Ledger = Ledger.new()
+        let ok1: bool = (try l.create_account(Account.new(U128.from_u64(1), 1u32, 1u16, AccountFlags.none(), 1))).is_ok()
+        let ok2: bool = (try l.create_account(Account.new(U128.from_u64(2), 1u32, 1u16, AccountFlags.none(), 2))).is_ok()
+        if ok1 && ok2 {
+            let batch: Vec<Transfer> = Vec.with_capacity(100)
+            for i in 0..100 {
+                let id: u64 = i + 10
+                batch.push(Transfer.new(
+                    U128.from_u64(id),
+                    U128.from_u64(1),
+                    U128.from_u64(2),
+                    U128.from_u64(500),
+                    1u32,
+                    1u16,
+                    id,
+                ))
+            }
+            let errs: Vec<BatchError> = l.post_transfers(batch)
+            if errs.is_empty() {
+                total_posted += l.transfer_count()
+            }
+        }
+    }
+    total_posted.black_box()
+}
+
+/// Benchmarks two-phase pending hold + partial capture cycles (50 cycles = 100 transfer ops per step).
+pub fn bench_two_phase_50(mut b: std.perf.Bencher) -> u64 {
+    let total: u64 = 0
+    while b.step() {
+        let l: Ledger = Ledger.new()
+        let ok1: bool = (try l.create_account(Account.new(U128.from_u64(1), 1u32, 1u16, AccountFlags.none(), 1))).is_ok()
+        let ok2: bool = (try l.create_account(Account.new(
+            U128.from_u64(2),
+            1u32,
+            1u16,
+            AccountFlags.from_bits(ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS),
+            2,
+        ))).is_ok()
+        let ok3: bool = (try l.post_transfer(Transfer.new(
+            U128.from_u64(3),
+            U128.from_u64(1),
+            U128.from_u64(2),
+            U128.from_u64(1_000_000),
+            1u32,
+            1u16,
+            3,
+        ))).is_ok()
+        if ok1 && ok2 && ok3 {
+            let ts: u64 = 10
+            for _ in 0..50 {
+                let pid: U128 = U128.from_u64(ts)
+                let hold: Transfer = Transfer {
+                    id: pid,
+                    debit_account_id: U128.from_u64(2),
+                    credit_account_id: U128.from_u64(1),
+                    amount: U128.from_u64(1000),
+                    pending_id: U128_ZERO,
+                    ledger: 1u32,
+                    code: 1u16,
+                    flags: TransferFlags.from_bits(TRANSFER_FLAG_PENDING),
+                    timeout: 5000,
+                    timestamp: ts,
+                }
+                if (try l.post_transfer(hold)).is_ok() {
+                    ts += 1
+                    let cap: Transfer = Transfer {
+                        id: U128.from_u64(ts),
+                        debit_account_id: U128_ZERO,
+                        credit_account_id: U128_ZERO,
+                        amount: U128.from_u64(750),
+                        pending_id: pid,
+                        ledger: 0u32,
+                        code: 0u16,
+                        flags: TransferFlags.from_bits(TRANSFER_FLAG_POST_PENDING),
+                        timeout: 0,
+                        timestamp: ts,
+                    }
+                    if (try l.post_transfer(cap)).is_ok() {
+                        total += 1
+                    }
+                    ts += 1
+                }
+            }
+        }
+    }
+    total.black_box()
+}
+
+/// Benchmarks WAL encode + IEEE CRC32 + full decode + CRC32 verification for 100 transfer frames.
+pub fn bench_wal_roundtrip_100(mut b: std.perf.Bencher) -> u64 {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_384)
+    let count: u64 = 0
+    while b.step() {
+        buf.clear()
+        for i in 0..100 {
+            let id: u64 = i + 1
+            let tx: Transfer = Transfer.new(
+                U128.from_u64(id),
+                U128.from_u64(1),
+                U128.from_u64(2),
+                U128.from_u64(1000 + i),
+                1u32,
+                1u16,
+                id,
+            )
+            encode_transfer_frame(tx, mut buf)
+        }
+        let scan: Result<ReplayScan, Error> = try scan_wal(buf, false)
+        if scan is .Ok(s) {
+            count += s.records.len()
+        }
+    }
+    count.black_box()
+}
