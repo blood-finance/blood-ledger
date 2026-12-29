@@ -231,6 +231,7 @@ pub enum Error {
     AccountsMustBeDifferent
     LedgerMismatch
     AccountClosed
+    AccountHasPending
     ExceedsCredits
     ExceedsDebits
     Overflow

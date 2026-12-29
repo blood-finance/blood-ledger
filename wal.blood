@@ -4,7 +4,9 @@ namespace blood_ledger
 pub const WAL_MAGIC: [u8; 4] = b"BLWL"
 pub const WAL_VERSION: u8 = 2
 /// Header layout (24 bytes):
-/// `[magic: 4B][version: 1B][kind: 1B][reserved: 2B][seq: u64 LE][prev_crc: u32 LE][payload_len: u32 LE]`
+/// `[magic: 4B][version: 1B][kind: 1B][hdr_crc16: u16 LE][seq: u64 LE][prev_crc: u32 LE][payload_len: u32 LE]`
+/// `hdr_crc16` independently checksums header bytes `0..6` and `8..24` so any corrupted length/seq/kind
+/// byte is caught immediately as `CorruptWalFrame` BEFORE checking remaining buffer length.
 pub const WAL_HEADER_LEN: u64 = 24
 pub const WAL_TRAILER_LEN: u64 = 4
 pub const WAL_ACCOUNT_PAYLOAD_LEN: u64 = 32
@@ -136,7 +138,18 @@ priv fn finish_frame(start: u64, mut out: std.bytes.Bytes) -> u32 {
     crc
 }
 
+priv fn compute_header_crc16(hdr24: [u8]) -> u16 {
+    let tmp: [u8; 24] = [0u8; 24]
+    for i in 0..24 {
+        tmp[i] = hdr24[i]
+    }
+    tmp[6] = 0u8
+    tmp[7] = 0u8
+    (crc32_ieee(tmp) & 0xFFFFu32).to_u16()
+}
+
 priv fn push_wal_header(kind: u8, seq: u64, prev_crc: u32, payload_len: u32, mut out: std.bytes.Bytes) {
+    let hdr_start: u64 = out.len()
     out.push_bytes(WAL_MAGIC)
     out.push_byte(WAL_VERSION)
     out.push_byte(kind)
@@ -144,6 +157,10 @@ priv fn push_wal_header(kind: u8, seq: u64, prev_crc: u32, payload_len: u32, mut
     out.push_u64_le(seq)
     out.push_u32_le(prev_crc)
     out.push_u32_le(payload_len)
+    let hcrc: u16 = compute_header_crc16(out.view_range(hdr_start, hdr_start + WAL_HEADER_LEN))
+    let dst: [u8] = out.slice_mut(hdr_start + 6, hdr_start + 8)
+    dst[0] = (hcrc & 0xFFu16).to_u8()
+    dst[1] = (hcrc >> 8).to_u8()
 }
 
 /// Appends a single validated, CRC32-chained `CreateAccount` WAL frame. Returns its CRC-32.
@@ -296,18 +313,32 @@ pub fn decode_frame(data: [u8], offset: u64) -> DecodedFrame fails { Error } {
         fail Error.UnsupportedWalVersion
     }
     let kind: u8 = data[offset + 5]
-    let reserved: u16 = load_u16_le(data, offset + 6)
-    if reserved != 0u16 {
+    let hdr_crc16: u16 = load_u16_le(data, offset + 6)
+    let expected_hcrc: u16 = compute_header_crc16(data[offset..(offset + WAL_HEADER_LEN)])
+    if hdr_crc16 != expected_hcrc {
         fail Error.CorruptWalFrame
     }
     let seq: u64 = load_u64_le_wal(data, offset + 8)
     let prev_crc: u32 = load_u32_le(data, offset + 16)
     let payload_len: u64 = load_u32_le(data, offset + 20).to_u64()
 
-    // Validate kind + exact payload_len BEFORE bounds check so mid-stream length corruption fails hard!
+    // Validate kind + exact payload_len + embedded batch count (if present) BEFORE bounds check!
     validate_kind_and_len(kind, payload_len)?
 
     let rem_after_hdr: u64 = data.len() - offset - WAL_HEADER_LEN
+    if rem_after_hdr >= 4 {
+        if kind == WAL_KIND_ACCOUNT_BATCH {
+            let count: u64 = load_u32_le(data, offset + WAL_HEADER_LEN).to_u64()
+            if count == 0 || 4 + count * WAL_ACCOUNT_PAYLOAD_LEN != payload_len {
+                fail Error.CorruptWalFrame
+            }
+        } else if kind == WAL_KIND_TRANSFER_BATCH {
+            let count: u64 = load_u32_le(data, offset + WAL_HEADER_LEN).to_u64()
+            if count == 0 || 4 + count * WAL_TRANSFER_PAYLOAD_LEN != payload_len {
+                fail Error.CorruptWalFrame
+            }
+        }
+    }
     if rem_after_hdr < payload_len + WAL_TRAILER_LEN {
         fail Error.TruncatedWalFrame
     }

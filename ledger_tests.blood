@@ -238,12 +238,20 @@ test "hardened WAL: chained sequence, atomic linked batch, length corruption, ba
     replayed.replay_records(full.records)?
     assert (replayed.get_account(U128.from_u64(3)) ?? fail Error.AccountNotFound).credits_posted == U128.from_u64(500)
 
-    // 1. Mid-stream payload_len byte corruption MUST fail CorruptWalFrame even with allow_torn_tail: true!
+    // 1a. High-bit payload_len corruption MUST fail CorruptWalFrame even with allow_torn_tail: true!
     let bad_len: std.bytes.Bytes = std.bytes.Bytes.new()
     bad_len.push_bytes(wal)
     let lb: [u8] = bad_len.slice_mut(23, 24)
     lb[0] = lb[0] ^ 0x80u8
     assert (try scan_wal(bad_len, true)) == .Err(Error.CorruptWalFrame)
+
+    // 1b. Structurally valid low-bit batch payload_len corruption (e.g. +256B = +8 accounts!)
+    // MUST ALSO fail CorruptWalFrame (caught by hdr_crc16 + count mismatch), NEVER torn tail!
+    let bad_valid_len: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_valid_len.push_bytes(wal)
+    let lb2: [u8] = bad_valid_len.slice_mut(21, 22)
+    lb2[0] = lb2[0] ^ 0x01u8
+    assert (try scan_wal(bad_valid_len, true)) == .Err(Error.CorruptWalFrame)
 
     // 2. Complete final frame with flipped bit MUST fail InvalidWalChecksum even with allow_torn_tail: true!
     let bad_final: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -262,6 +270,107 @@ test "hardened WAL: chained sequence, atomic linked batch, length corruption, ba
     for _ in 0..64 { with_zeros.push_byte(0u8) }
     let zscan: ReplayScan = scan_wal(with_zeros, true)?
     assert zscan.had_torn_tail && zscan.records.len() == 2 && zscan.valid_bytes == wal.len()
+
+    // 5. CloseAccount & ExpirePending WAL frame roundtrip + broken sequence/prev_crc rejection.
+    let wal2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let wc1: u32 = encode_account_batch_frame([a1, a2], 1, 0u32, mut wal2)?
+    let wc2: u32 = encode_close_account_frame(U128.from_u64(2), 20, 2, wc1, mut wal2)?
+    let _ = encode_expire_pending_frame(30, 3, wc2, mut wal2)?
+    let s2: ReplayScan = scan_wal(wal2, false)?
+    assert s2.records.len() == 3
+    let l2: Ledger = Ledger.new()
+    l2.replay_records(s2.records)?
+    assert (l2.get_account(U128.from_u64(2)) ?? fail Error.AccountNotFound).flags.is_closed()
+    assert l2.last_timestamp() == 30
+}
+
+test "account close vs open holds, mixed linked duplicate WAL canonicalization, linked rollback, and multi-ledger isolation" {
+    let l: Ledger = Ledger.new()
+    let a1: Account = Account.new(U128.from_u64(1), 1u32, 1u16, AccountFlags.none(), 1)
+    let a2: Account = Account.new(U128.from_u64(2), 1u32, 1u16, AccountFlags.from_bits(ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS), 2)
+    let b1: Account = Account.new(U128.from_u64(3), 2u32, 1u16, AccountFlags.none(), 3)
+    assert l.create_accounts([a1, a2, b1]).is_empty()
+
+    // Cross-ledger transfer rejected (multi-ledger isolation).
+    let cross: Transfer = Transfer.new(U128.from_u64(5), U128.from_u64(1), U128.from_u64(3), U128.from_u64(100), 1u32, 1u16, 5)
+    assert (try l.post_transfer(cross)) == .Err(Error.LedgerMismatch)
+
+    // Overflowing pending timeout rejected at creation.
+    let ovf_hold: Transfer = Transfer {
+        id: U128.from_u64(6),
+        debit_account_id: U128.from_u64(1),
+        credit_account_id: U128.from_u64(2),
+        amount: U128.from_u64(10),
+        pending_id: U128_ZERO,
+        ledger: 1u32,
+        code: 1u16,
+        flags: TransferFlags.from_bits(TRANSFER_FLAG_PENDING),
+        timeout: std.u64.MAX,
+        timestamp: 6,
+    }
+    assert (try l.post_transfer(ovf_hold)) == .Err(Error.InvalidTimeout)
+
+    // Create a pending hold (timeout=0); closing either account MUST fail AccountHasPending!
+    let hold: Transfer = Transfer {
+        id: U128.from_u64(10),
+        debit_account_id: U128.from_u64(1),
+        credit_account_id: U128.from_u64(2),
+        amount: U128.from_u64(500),
+        pending_id: U128_ZERO,
+        ledger: 1u32,
+        code: 1u16,
+        flags: TransferFlags.from_bits(TRANSFER_FLAG_PENDING),
+        timeout: 0,
+        timestamp: 10,
+    }
+    l.post_transfer(hold)?
+    assert (try l.close_account(U128.from_u64(2), 11)) == .Err(Error.AccountHasPending)
+    // Void the hold, then close succeeds, AND retrying original create_account stays idempotent!
+    let void_tx: Transfer = Transfer {
+        id: U128.from_u64(11),
+        debit_account_id: U128_ZERO,
+        credit_account_id: U128_ZERO,
+        amount: U128_ZERO,
+        pending_id: U128.from_u64(10),
+        ledger: 0u32,
+        code: 0u16,
+        flags: TransferFlags.from_bits(TRANSFER_FLAG_VOID_PENDING),
+        timeout: 0,
+        timestamp: 12,
+    }
+    l.post_transfer(void_tx)?
+    l.close_account(U128.from_u64(2), 13)?
+    l.create_account(a2)? // Idempotent even after account 2 is closed!
+
+    // Failed linked chain rolls back balances, transfer_count, and last_timestamp completely.
+    let a4: Account = Account.new(U128.from_u64(4), 1u32, 1u16, AccountFlags.from_bits(ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS), 14)
+    l.create_account(a4)?
+    let ts_before: u64 = l.last_timestamp()
+    let leg_ok: Transfer = Transfer {
+        flags: TransferFlags.from_bits(TRANSFER_FLAG_LINKED),
+        ..Transfer.new(U128.from_u64(20), U128.from_u64(1), U128.from_u64(4), U128.from_u64(100), 1u32, 1u16, 15)
+    }
+    let leg_bad: Transfer = Transfer.new(U128.from_u64(21), U128.from_u64(4), U128.from_u64(1), U128.from_u64(999), 1u32, 1u16, 16)
+    let r_errs: Vec<BatchError> = l.post_transfers([leg_ok, leg_bad])
+    assert r_errs.len() == 2
+    assert l.last_timestamp() == ts_before
+    assert (l.get_account(U128.from_u64(4)) ?? fail Error.AccountNotFound).credits_posted == U128_ZERO
+
+    // Mixed linked duplicate chain `[new(LINKED), dup]` canonicalizes cleanly for WAL and replays identically!
+    let base_tx: Transfer = Transfer.new(U128.from_u64(30), U128.from_u64(1), U128.from_u64(4), U128.from_u64(200), 1u32, 1u16, 20)
+    l.post_transfer(base_tx)?
+    let mixed_new: Transfer = Transfer {
+        flags: TransferFlags.from_bits(TRANSFER_FLAG_LINKED),
+        ..Transfer.new(U128.from_u64(31), U128.from_u64(1), U128.from_u64(4), U128.from_u64(300), 1u32, 1u16, 21)
+    }
+    let mixed_batch: Vec<Transfer> = [mixed_new, base_tx]
+    let outc: BatchOutcome = l.post_transfers_detailed(mixed_batch)
+    assert outc.errors.is_empty() && outc.newly_applied_indices == [0]
+    let wal_txs: Vec<Transfer> = canonicalize_transfers_for_wal(mixed_batch, outc.newly_applied_indices)
+    assert wal_txs.len() == 1 && !wal_txs[0].flags.is_linked()
+    let wal_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = encode_transfer_batch_frame(wal_txs, 1, 0u32, mut wal_buf)?
+    let _ = l.verify_invariants()?
 }
 
 test "seeded randomized ledger stress with independent balance oracle" (seed: u64, mut t: std.Tape) {

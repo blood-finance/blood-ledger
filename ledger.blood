@@ -102,6 +102,7 @@ pub fn Ledger.snapshot_accounts(l: Ledger) -> Vec<Account> {
 }
 
 /// Closes an existing account at a strictly advancing deterministic `timestamp`.
+/// Rejects closure while any pending debit or credit hold remains open (`Error.AccountHasPending`).
 pub fn Ledger.close_account(mut l: Ledger, id: U128, timestamp: u64) fails { Error } {
     if id.is_zero() { fail Error.ZeroId }
     if timestamp == 0 { fail Error.ZeroTimestamp }
@@ -109,6 +110,9 @@ pub fn Ledger.close_account(mut l: Ledger, id: U128, timestamp: u64) fails { Err
     let existing: Account = l.accounts.lookup(id) ?? fail Error.AccountNotFound
     if existing.flags.is_closed() {
         return
+    }
+    if !existing.debits_pending.is_zero() || !existing.credits_pending.is_zero() {
+        fail Error.AccountHasPending
     }
     let updated: Account = Account {
         flags: existing.flags.with_flag(ACCOUNT_FLAG_CLOSED),
@@ -196,6 +200,86 @@ priv fn Ledger.create_account_inner(mut l: Ledger, acct: Account) -> bool fails 
     l.accounts.insert(acct.id, stored)
     l.last_timestamp = acct.timestamp
     true
+}
+
+/// Canonicalizes the newly applied subset of an account batch for WAL persistence:
+/// preserves `ACCOUNT_FLAG_LINKED` within surviving chains while clearing `LINKED` on the final
+/// surviving item of any chain whose original terminator was an already-committed idempotent duplicate.
+pub fn canonicalize_accounts_for_wal(
+    batch: [Account],
+    newly_applied_indices: [u64],
+) -> Vec<Account> {
+    let applied_set: Set<u64> = Set.new()
+    for idx in newly_applied_indices {
+        let _ = applied_set.insert(idx)
+    }
+    let out: Vec<Account> = Vec.with_capacity(newly_applied_indices.len())
+    let i: u64 = 0
+    while i < batch.len() {
+        let chain_start: u64 = i
+        let chain_end: u64 = i
+        while chain_end + 1 < batch.len() && batch[chain_end].flags.is_linked() {
+            chain_end += 1
+        }
+        let chain_new: Vec<u64> = []
+        for k in chain_start..=chain_end {
+            if applied_set.contains(k) {
+                chain_new.push(k)
+            }
+        }
+        for pos in 0..chain_new.len() {
+            let a: Account = batch[chain_new[pos]]
+            let is_last: bool = pos + 1 == chain_new.len()
+            let flags: AccountFlags = if is_last {
+                AccountFlags.from_bits(a.flags.bits & ~ACCOUNT_FLAG_LINKED)
+            } else {
+                AccountFlags.from_bits(a.flags.bits | ACCOUNT_FLAG_LINKED)
+            }
+            out.push(Account { flags, ..a })
+        }
+        i = chain_end + 1
+    }
+    out
+}
+
+/// Canonicalizes the newly applied subset of a transfer batch for WAL persistence:
+/// preserves `TRANSFER_FLAG_LINKED` within surviving chains while clearing `LINKED` on the final
+/// surviving item of any chain whose original terminator was an already-committed idempotent duplicate.
+pub fn canonicalize_transfers_for_wal(
+    batch: [Transfer],
+    newly_applied_indices: [u64],
+) -> Vec<Transfer> {
+    let applied_set: Set<u64> = Set.new()
+    for idx in newly_applied_indices {
+        let _ = applied_set.insert(idx)
+    }
+    let out: Vec<Transfer> = Vec.with_capacity(newly_applied_indices.len())
+    let i: u64 = 0
+    while i < batch.len() {
+        let chain_start: u64 = i
+        let chain_end: u64 = i
+        while chain_end + 1 < batch.len() && batch[chain_end].flags.is_linked() {
+            chain_end += 1
+        }
+        let chain_new: Vec<u64> = []
+        for k in chain_start..=chain_end {
+            if applied_set.contains(k) {
+                chain_new.push(k)
+            }
+        }
+        for pos in 0..chain_new.len() {
+            let t: Transfer = batch[chain_new[pos]]
+            let is_last: bool = pos + 1 == chain_new.len()
+            let flags: TransferFlags = if is_last {
+                TransferFlags.from_bits(t.flags.bits & ~TRANSFER_FLAG_LINKED)
+            } else {
+                TransferFlags.from_bits(t.flags.bits | TRANSFER_FLAG_LINKED)
+            }
+            out.push(Transfer { flags, ..t })
+        }
+        i = chain_end + 1
+    }
+    out
 }
 
 /// Creates a batch of accounts with `ACCOUNT_FLAG_LINKED` atomic chains.
@@ -502,7 +586,6 @@ priv fn validate_account_input(acct: Account) fails { Error } {
     let allowed: u16 = ACCOUNT_FLAG_LINKED
         | ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS
         | ACCOUNT_FLAG_CREDITS_MUST_NOT_EXCEED_DEBITS
-        | ACCOUNT_FLAG_CLOSED
     if (acct.flags.bits & ~allowed) != 0u16 {
         fail Error.InvalidFlags
     }
@@ -519,8 +602,9 @@ priv fn validate_account_input(acct: Account) fails { Error } {
 }
 
 priv fn same_account_spec(a: Account, b: Account) -> bool {
-    let norm_a: u16 = a.flags.bits & ~ACCOUNT_FLAG_LINKED
-    let norm_b: u16 = b.flags.bits & ~ACCOUNT_FLAG_LINKED
+    let mask: u16 = ~(ACCOUNT_FLAG_LINKED | ACCOUNT_FLAG_CLOSED)
+    let norm_a: u16 = a.flags.bits & mask
+    let norm_b: u16 = b.flags.bits & mask
     a.id == b.id && a.ledger == b.ledger && a.code == b.code && norm_a == norm_b
 }
 
@@ -659,7 +743,8 @@ priv fn Ledger.apply_transfer_tracked(
             .Some(a) => a
             .None => fail Error.AccountNotFound
         }
-        if debit_acct.flags.is_closed() || credit_acct.flags.is_closed() {
+        // Permit VOID_PENDING on closed accounts (releasing reservations); block POST_PENDING on closed accounts.
+        if tx.flags.is_post_pending() && (debit_acct.flags.is_closed() || credit_acct.flags.is_closed()) {
             fail Error.AccountClosed
         }
 
@@ -766,6 +851,9 @@ priv fn Ledger.apply_transfer_tracked(
     let new_debit: Account = debit_acct
     let new_credit: Account = credit_acct
     if tx.flags.is_pending() {
+        if tx.timeout > 0 {
+            let _ = tx.timestamp.checked_add(tx.timeout) catch { _ => fail Error.InvalidTimeout }
+        }
         new_debit.debits_pending = U128.checked_add(debit_acct.debits_pending, eff_amount)?
         new_credit.credits_pending = U128.checked_add(credit_acct.credits_pending, eff_amount)?
     } else {
