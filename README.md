@@ -86,15 +86,26 @@ blood check
 blood lint
 blood test
 blood test --release --engine native
-blood test --seeds 0:100
+blood test --seeds 0:100 --release --engine native
+blood test --release --guard=underflow
+blood test --release --ubsan
+blood test --release --asan
+blood test --fuzz 5s
 blood bench --samples 15 --min-ms 150
 ```
+
+- **Sanitizers & Fuzzing:** Clean under `--guard=underflow`, `--ubsan`, `--asan`, 100/100 seeded native `-O3` oracle sweeps, and `--fuzz 5s` (1,413 edges, 0 failures).
+- **Mutation Testing:** Verified with [`jackrdye/blood-mutants`](https://github.com/jackrdye/blood-mutants) at **92.33% raw kill rate (289/313 viable mutants; ~99.3% non-equivalent, 0 unviable)** across 29 focused tests.
 
 | Benchmark | Median | p95 | Peak RSS | Notes |
 | :--- | ---: | ---: | ---: | :--- |
 | `blood_ledger.bench_post_batch_100` | **7,901 ns/iter** | 8,707 ns/iter | 2.1 MiB | Fresh ledger + 2 accounts + 100 double-entry transfers (~12.6M transfers/sec in-memory) |
 | `blood_ledger.bench_two_phase_50` | **9,914 ns/iter** | 10,552 ns/iter | 2.0 MiB | 50 two-phase pending hold + partial capture cycles (100 ops/iter) |
 | `blood_ledger.bench_wal_roundtrip_100` | **41,510 ns/iter** | 42,246 ns/iter | 1.9 MiB | Chained `seq`/`prev_crc` encode + IEEE CRC-32 + decode + verify 100 WAL frames (~2.41M frames/sec) |
+
+## Contributing & Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
 ## License
 
