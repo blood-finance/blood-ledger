@@ -7,6 +7,14 @@ pub struct BatchError {
     pub error: Error
 }
 
+/// Detailed outcome of a batch operation distinguishing newly applied items from idempotent replays
+/// and failures (allows durable WAL wrappers to persist ONLY newly committed items).
+@derive(Eq, Show)
+pub struct BatchOutcome {
+    pub errors: Vec<BatchError>
+    pub newly_applied_indices: Vec<u64>
+}
+
 priv struct AccountUndo {
     id: U128
     prev: Option<Account>
@@ -18,17 +26,26 @@ priv struct PendingUndo {
     prev: Option<PendingStatus>
 }
 
+priv struct TransferUndo {
+    id: U128
+    prev_tx: Option<Transfer>
+    prev_req: Option<Transfer>
+}
+
 /// Pure, deterministic double-entry accounting engine (`caps: []` — zero ambient capabilities).
 ///
 /// Enforces:
-/// - Strict debit/credit conservation across every ledger
-/// - Exact 128-bit unsigned balances (zero floats)
-/// - Atomic linked chains with O(chain_len) rollback on failure
-/// - Two-phase pending holds (`PENDING` / `POST_PENDING` / `VOID_PENDING`) with partial capture & expiry
-/// - Idempotent duplicate replay vs. conflicting payload rejection
+/// - Strict debit/credit conservation across every ledger (verified with 192-bit `WideSum` accumulators)
+/// - Exact 128-bit unsigned balances with representability guards (`posted + pending <= U128_MAX`)
+/// - Strictly positive monotonic timestamps (`timestamp == 0` rejected with `Error.ZeroTimestamp`)
+/// - Atomic linked chains with O(chain_len) undo-log rollback (standalone `LINKED` rejected)
+/// - Two-phase pending holds (`PENDING` / `POST_PENDING` / `VOID_PENDING`) + deterministic `expire_pending`
+/// - Exact idempotent replay across standard, two-phase capture/void, and balancing transfers
 pub struct Ledger {
     priv accounts: Map<U128, Account>
     priv transfers: Map<U128, Transfer>
+    /// Original normalized request per transfer ID (used for exact idempotency comparisons).
+    priv transfer_requests: Map<U128, Transfer>
     priv pending_states: Map<U128, PendingStatus>
     priv last_timestamp: u64
 }
@@ -37,6 +54,7 @@ pub fn Ledger.new() -> Ledger {
     Ledger {
         accounts: Map.new(),
         transfers: Map.new(),
+        transfer_requests: Map.new(),
         pending_states: Map.new(),
         last_timestamp: 0,
     }
@@ -66,24 +84,103 @@ pub fn Ledger.pending_status(l: Ledger, id: U128) -> Option<PendingStatus> {
     l.pending_states.lookup(id)
 }
 
-/// Creates a single account. Idempotent if an identical account definition already exists.
-pub fn Ledger.create_account(mut l: Ledger, acct: Account) fails { Error } {
-    validate_account_input(acct)?
-    if acct.timestamp > 0 && acct.timestamp <= l.last_timestamp {
-        // Allow idempotent replay of an already-existing identical account even with its original timestamp.
-        if l.accounts.lookup(acct.id) is .Some(existing) {
-            if same_account_spec(existing, acct) {
-                return
-            }
-            fail Error.AccountExistsDiff
-        }
-        fail Error.TimestampMustAdvance
+/// Returns all accounts in deterministic order (sorted by `Account.id`) for snapshot comparisons.
+pub fn Ledger.snapshot_accounts(l: Ledger) -> Vec<Account> {
+    let keys: [U128] = l.accounts.keys_view()
+    let sorted: Vec<U128> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        sorted.push(keys[i])
     }
+    sorted.sort()
+    let out: Vec<Account> = Vec.with_capacity(sorted.len())
+    for i in 0..sorted.len() {
+        if l.accounts.lookup(sorted[i]) is .Some(a) {
+            out.push(a)
+        }
+    }
+    out
+}
+
+/// Closes an existing account at a strictly advancing deterministic `timestamp`.
+pub fn Ledger.close_account(mut l: Ledger, id: U128, timestamp: u64) fails { Error } {
+    if id.is_zero() { fail Error.ZeroId }
+    if timestamp == 0 { fail Error.ZeroTimestamp }
+    if timestamp <= l.last_timestamp { fail Error.TimestampMustAdvance }
+    let existing: Account = l.accounts.lookup(id) ?? fail Error.AccountNotFound
+    if existing.flags.is_closed() {
+        return
+    }
+    let updated: Account = Account {
+        flags: existing.flags.with_flag(ACCOUNT_FLAG_CLOSED),
+        ..existing
+    }
+    l.accounts.insert(id, updated)
+    l.last_timestamp = timestamp
+}
+
+/// Deterministically expires all open pending holds whose `timestamp + timeout <= now_timestamp`,
+/// releasing reserved `debits_pending` and `credits_pending` back to available balances.
+/// Returns the number of holds expired.
+pub fn Ledger.expire_pending(mut l: Ledger, now_timestamp: u64) -> u64 fails { Error } {
+    if now_timestamp == 0 { fail Error.ZeroTimestamp }
+    if now_timestamp <= l.last_timestamp { fail Error.TimestampMustAdvance }
+    let pids: [U128] = l.pending_states.keys_view()
+    let to_expire: Vec<U128> = []
+    for i in 0..pids.len() {
+        let pid: U128 = pids[i]
+        if l.pending_states.lookup(pid) is .Some(PendingStatus.Open) {
+            if l.transfers.lookup(pid) is .Some(ptx) {
+                if ptx.timeout > 0 {
+                    let expiry: u64 = ptx.timestamp.checked_add(ptx.timeout) ?? std.u64.MAX
+                    if now_timestamp >= expiry {
+                        to_expire.push(pid)
+                    }
+                }
+            }
+        }
+    }
+    let expired_count: u64 = 0
+    for i in 0..to_expire.len() {
+        let pid: U128 = to_expire[i]
+        let ptx: Transfer = l.transfers.lookup(pid) ?? fail Error.PendingNotFound
+        let debit_acct: Account = l.accounts.lookup(ptx.debit_account_id) ?? fail Error.AccountNotFound
+        let credit_acct: Account = l.accounts.lookup(ptx.credit_account_id) ?? fail Error.AccountNotFound
+        let new_debit: Account = Account {
+            debits_pending: U128.checked_sub(debit_acct.debits_pending, ptx.amount)?,
+            ..debit_acct
+        }
+        let new_credit: Account = Account {
+            credits_pending: U128.checked_sub(credit_acct.credits_pending, ptx.amount)?,
+            ..credit_acct
+        }
+        l.accounts.insert(new_debit.id, new_debit)
+        l.accounts.insert(new_credit.id, new_credit)
+        l.pending_states.insert(pid, PendingStatus.Expired)
+        expired_count += 1
+    }
+    l.last_timestamp = now_timestamp
+    expired_count
+}
+
+/// Creates a single unlinked account. Rejects `ACCOUNT_FLAG_LINKED` and `timestamp == 0`.
+/// Idempotent if an identical account definition already exists.
+pub fn Ledger.create_account(mut l: Ledger, acct: Account) fails { Error } {
+    if acct.flags.is_linked() {
+        fail Error.LinkedEventChainOpen
+    }
+    let _ = l.create_account_inner(acct)?
+}
+
+priv fn Ledger.create_account_inner(mut l: Ledger, acct: Account) -> bool fails { Error } {
+    validate_account_input(acct)?
     if l.accounts.lookup(acct.id) is .Some(existing) {
         if same_account_spec(existing, acct) {
-            return
+            return false
         }
         fail Error.AccountExistsDiff
+    }
+    if acct.timestamp <= l.last_timestamp {
+        fail Error.TimestampMustAdvance
     }
     let stored: Account = Account {
         id: acct.id,
@@ -97,25 +194,28 @@ pub fn Ledger.create_account(mut l: Ledger, acct: Account) fails { Error } {
         timestamp: acct.timestamp,
     }
     l.accounts.insert(acct.id, stored)
-    if acct.timestamp > l.last_timestamp {
-        l.last_timestamp = acct.timestamp
-    }
+    l.last_timestamp = acct.timestamp
+    true
 }
 
-/// Creates a batch of accounts with TigerBeetle-style `ACCOUNT_FLAG_LINKED` atomic chains.
-/// Returns a list of per-index errors (empty when every account succeeded).
+/// Creates a batch of accounts with `ACCOUNT_FLAG_LINKED` atomic chains.
 pub fn Ledger.create_accounts(mut l: Ledger, batch: [Account]) -> Vec<BatchError> {
+    let outcome: BatchOutcome = l.create_accounts_detailed(batch)
+    outcome.errors
+}
+
+/// Creates a batch of accounts returning both per-index errors and newly applied indices (excluding idempotent replays).
+pub fn Ledger.create_accounts_detailed(mut l: Ledger, batch: [Account]) -> BatchOutcome {
     let errors: Vec<BatchError> = []
+    let newly_applied: Vec<u64> = []
     let i: u64 = 0
     while i < batch.len() {
-        // Locate end of linked chain starting at `i`.
         let chain_start: u64 = i
         let chain_end: u64 = i
         while chain_end < batch.len() && batch[chain_end].flags.is_linked() {
             chain_end += 1
         }
         if chain_end >= batch.len() {
-            // Unclosed linked chain at tail of batch.
             for k in chain_start..batch.len() {
                 let err: Error = if k + 1 == batch.len() {
                     Error.LinkedEventChainOpen
@@ -126,27 +226,32 @@ pub fn Ledger.create_accounts(mut l: Ledger, batch: [Account]) -> Vec<BatchError
             }
             break
         }
-        // Fast path: unlinked single item.
         if chain_start == chain_end {
-            let res: Result<(), Error> = try l.create_account(batch[chain_start])
-            if res is .Err(e) {
-                errors.push(BatchError { index: chain_start, error: e })
+            let res: Result<bool, Error> = try l.create_account_inner(batch[chain_start])
+            match res {
+                .Ok(is_new) => {
+                    if is_new { newly_applied.push(chain_start) }
+                }
+                .Err(e) => {
+                    errors.push(BatchError { index: chain_start, error: e })
+                }
             }
             i = chain_end + 1
             continue
         }
-        // Linked chain [chain_start..=chain_end]: execute with O(chain_len) undo log.
         let undo_accts: Vec<AccountUndo> = []
+        let chain_new: Vec<u64> = []
         let saved_ts: u64 = l.last_timestamp
         let failed_idx: Option<u64> = .None
         let failed_err: Error = Error.LinkedEventFailed
         for k in chain_start..=chain_end {
             let item: Account = batch[k]
             let prev: Option<Account> = l.accounts.lookup(item.id)
-            let res: Result<(), Error> = try l.create_account(item)
+            let res: Result<bool, Error> = try l.create_account_inner(item)
             match res {
-                .Ok(_) => {
+                .Ok(is_new) => {
                     undo_accts.push(AccountUndo { id: item.id, prev })
+                    if is_new { chain_new.push(k) }
                 }
                 .Err(e) => {
                     failed_idx = .Some(k)
@@ -156,7 +261,6 @@ pub fn Ledger.create_accounts(mut l: Ledger, batch: [Account]) -> Vec<BatchError
             }
         }
         if failed_idx is .Some(bad_k) {
-            // Roll back in reverse order.
             let u: u64 = undo_accts.len()
             while u > 0 {
                 u -= 1
@@ -171,24 +275,37 @@ pub fn Ledger.create_accounts(mut l: Ledger, batch: [Account]) -> Vec<BatchError
                 let err: Error = if k == bad_k { failed_err } else { Error.LinkedEventFailed }
                 errors.push(BatchError { index: k, error: err })
             }
+        } else {
+            for k in chain_new {
+                newly_applied.push(k)
+            }
         }
         i = chain_end + 1
     }
-    errors
+    BatchOutcome { errors, newly_applied_indices: newly_applied }
 }
 
-/// Posts a single double-entry transfer (standard, pending, post_pending, void_pending, or balancing).
+/// Posts a single unlinked double-entry transfer. Rejects `TRANSFER_FLAG_LINKED` and `timestamp == 0`.
 pub fn Ledger.post_transfer(mut l: Ledger, tx: Transfer) fails { Error } {
+    if tx.flags.is_linked() {
+        fail Error.LinkedEventChainOpen
+    }
     let undo_a: Vec<AccountUndo> = []
     let undo_p: Vec<PendingUndo> = []
-    let undo_t: Vec<U128> = []
-    l.apply_transfer_tracked(tx, mut undo_a, mut undo_p, mut undo_t)?
+    let undo_t: Vec<TransferUndo> = []
+    let _ = l.apply_transfer_tracked(tx, mut undo_a, mut undo_p, mut undo_t)?
 }
 
 /// Posts a batch of transfers with `TRANSFER_FLAG_LINKED` all-or-nothing atomic rollback.
-/// Returns per-index errors (empty when every transfer succeeded).
 pub fn Ledger.post_transfers(mut l: Ledger, batch: [Transfer]) -> Vec<BatchError> {
+    let outcome: BatchOutcome = l.post_transfers_detailed(batch)
+    outcome.errors
+}
+
+/// Posts a batch of transfers returning both per-index errors and newly applied indices.
+pub fn Ledger.post_transfers_detailed(mut l: Ledger, batch: [Transfer]) -> BatchOutcome {
     let errors: Vec<BatchError> = []
+    let newly_applied: Vec<u64> = []
     let i: u64 = 0
     while i < batch.len() {
         let chain_start: u64 = i
@@ -208,31 +325,49 @@ pub fn Ledger.post_transfers(mut l: Ledger, batch: [Transfer]) -> Vec<BatchError
             break
         }
         if chain_start == chain_end {
-            let res: Result<(), Error> = try l.post_transfer(batch[chain_start])
-            if res is .Err(e) {
-                errors.push(BatchError { index: chain_start, error: e })
+            let undo_a: Vec<AccountUndo> = []
+            let undo_p: Vec<PendingUndo> = []
+            let undo_t: Vec<TransferUndo> = []
+            let res: Result<bool, Error> = try l.apply_transfer_tracked(
+                batch[chain_start],
+                mut undo_a,
+                mut undo_p,
+                mut undo_t,
+            )
+            match res {
+                .Ok(is_new) => {
+                    if is_new { newly_applied.push(chain_start) }
+                }
+                .Err(e) => {
+                    errors.push(BatchError { index: chain_start, error: e })
+                }
             }
             i = chain_end + 1
             continue
         }
-        // Linked atomic chain [chain_start..=chain_end].
         let undo_a: Vec<AccountUndo> = []
         let undo_p: Vec<PendingUndo> = []
-        let undo_t: Vec<U128> = []
+        let undo_t: Vec<TransferUndo> = []
+        let chain_new: Vec<u64> = []
         let saved_ts: u64 = l.last_timestamp
         let failed_idx: Option<u64> = .None
         let failed_err: Error = Error.LinkedEventFailed
         for k in chain_start..=chain_end {
-            let res: Result<(), Error> = try l.apply_transfer_tracked(
+            let res: Result<bool, Error> = try l.apply_transfer_tracked(
                 batch[k],
                 mut undo_a,
                 mut undo_p,
                 mut undo_t,
             )
-            if res is .Err(e) {
-                failed_idx = .Some(k)
-                failed_err = e
-                break
+            match res {
+                .Ok(is_new) => {
+                    if is_new { chain_new.push(k) }
+                }
+                .Err(e) => {
+                    failed_idx = .Some(k)
+                    failed_err = e
+                    break
+                }
             }
         }
         if failed_idx is .Some(bad_k) {
@@ -241,75 +376,98 @@ pub fn Ledger.post_transfers(mut l: Ledger, batch: [Transfer]) -> Vec<BatchError
                 let err: Error = if k == bad_k { failed_err } else { Error.LinkedEventFailed }
                 errors.push(BatchError { index: k, error: err })
             }
+        } else {
+            for k in chain_new {
+                newly_applied.push(k)
+            }
         }
         i = chain_end + 1
     }
-    errors
+    BatchOutcome { errors, newly_applied_indices: newly_applied }
 }
 
-/// Replays a sequence of decoded WAL records into the ledger.
+/// Replays decoded WAL records into the ledger, preserving atomic linked chains across batches.
 pub fn Ledger.replay_records(mut l: Ledger, records: [WalRecord]) fails { Error } {
     for i in 0..records.len() {
         match records[i] {
             .CreateAccount(acct) => { l.create_account(acct)? }
             .PostTransfer(tx) => { l.post_transfer(tx)? }
+            .CreateAccountBatch(accts) => {
+                let errs: Vec<BatchError> = l.create_accounts(accts)
+                if !errs.is_empty() {
+                    fail errs[0].error
+                }
+            }
+            .PostTransferBatch(txs) => {
+                let errs: Vec<BatchError> = l.post_transfers(txs)
+                if !errs.is_empty() {
+                    fail errs[0].error
+                }
+            }
+            .CloseAccount { id, timestamp } => { l.close_account(id, timestamp)? }
+            .ExpirePending { now_timestamp } => { let _ = l.expire_pending(now_timestamp)? }
         }
     }
 }
 
-/// Verifies global double-entry conservation and all account balance invariants across every ledger.
-/// Fails with `Error.ConservationViolation` if any invariant is broken.
+/// Verifies global double-entry conservation (using 192-bit `WideSum` accumulators),
+/// per-account balance guards, AND exact per-account pending-transfer attribution across every ledger.
 pub fn Ledger.verify_invariants(l: Ledger) -> Vec<LedgerConservation> fails { Error } {
-    let by_ledger: Map<u32, LedgerConservation> = Map.new()
-    let ids: [U128] = l.accounts.keys_view()
-    for i in 0..ids.len() {
-        let acct: Account = l.accounts.lookup(ids[i]) ?? fail Error.AccountNotFound
-        // Per-account flag invariants.
-        if acct.flags.debits_must_not_exceed_credits() {
-            let total_debits: U128 = U128.checked_add(acct.debits_posted, acct.debits_pending)?
-            if total_debits > acct.credits_posted {
-                fail Error.ConservationViolation
-            }
-        }
-        if acct.flags.credits_must_not_exceed_debits() {
-            let total_credits: U128 = U128.checked_add(acct.credits_posted, acct.credits_pending)?
-            if total_credits > acct.debits_posted {
-                fail Error.ConservationViolation
-            }
-        }
-        let cur: LedgerConservation = match by_ledger.lookup(acct.ledger) {
-            .Some(existing) => existing
-            .None => LedgerConservation {
-                ledger: acct.ledger,
-                account_count: 0,
-                total_debits_posted: U128_ZERO,
-                total_credits_posted: U128_ZERO,
-                total_debits_pending: U128_ZERO,
-                total_credits_pending: U128_ZERO,
-            }
-        }
-        let updated: LedgerConservation = LedgerConservation {
-            ledger: cur.ledger,
-            account_count: cur.account_count + 1,
-            total_debits_posted: U128.checked_add(cur.total_debits_posted, acct.debits_posted)?,
-            total_credits_posted: U128.checked_add(cur.total_credits_posted, acct.credits_posted)?,
-            total_debits_pending: U128.checked_add(cur.total_debits_pending, acct.debits_pending)?,
-            total_credits_pending: U128.checked_add(cur.total_credits_pending, acct.credits_pending)?,
-        }
-        by_ledger.insert(acct.ledger, updated)
-    }
-
-    // Verify open pending transfers sum exactly to account pending balances per ledger.
-    let pending_sums: Map<u32, U128> = Map.new()
+    // Reconstruct expected per-account pending debits and credits from all Open pending transfers.
+    let exp_debits_pending: Map<U128, U128> = Map.new()
+    let exp_credits_pending: Map<U128, U128> = Map.new()
     let pids: [U128] = l.pending_states.keys_view()
     for i in 0..pids.len() {
         let pid: U128 = pids[i]
         let st: PendingStatus = l.pending_states.lookup(pid) ?? fail Error.PendingNotFound
         if st is .Open {
             let ptx: Transfer = l.transfers.lookup(pid) ?? fail Error.PendingNotFound
-            let prev_sum: U128 = pending_sums.lookup(ptx.ledger) ?? U128_ZERO
-            pending_sums.insert(ptx.ledger, U128.checked_add(prev_sum, ptx.amount)?)
+            let prev_d: U128 = exp_debits_pending.lookup(ptx.debit_account_id) ?? U128_ZERO
+            exp_debits_pending.insert(ptx.debit_account_id, U128.checked_add(prev_d, ptx.amount)?)
+            let prev_c: U128 = exp_credits_pending.lookup(ptx.credit_account_id) ?? U128_ZERO
+            exp_credits_pending.insert(ptx.credit_account_id, U128.checked_add(prev_c, ptx.amount)?)
         }
+    }
+
+    let by_ledger: Map<u32, LedgerConservation> = Map.new()
+    let ids: [U128] = l.accounts.keys_view()
+    for i in 0..ids.len() {
+        let acct: Account = l.accounts.lookup(ids[i]) ?? fail Error.AccountNotFound
+        // Per-account pending attribution check!
+        let want_dp: U128 = exp_debits_pending.lookup(acct.id) ?? U128_ZERO
+        let want_cp: U128 = exp_credits_pending.lookup(acct.id) ?? U128_ZERO
+        if acct.debits_pending != want_dp || acct.credits_pending != want_cp {
+            fail Error.ConservationViolation
+        }
+        // Combined representability check (`posted + pending <= U128_MAX`).
+        let total_debits: U128 = U128.checked_add(acct.debits_posted, acct.debits_pending)?
+        let total_credits: U128 = U128.checked_add(acct.credits_posted, acct.credits_pending)?
+        if acct.flags.debits_must_not_exceed_credits() && total_debits > acct.credits_posted {
+            fail Error.ConservationViolation
+        }
+        if acct.flags.credits_must_not_exceed_debits() && total_credits > acct.debits_posted {
+            fail Error.ConservationViolation
+        }
+        let cur: LedgerConservation = match by_ledger.lookup(acct.ledger) {
+            .Some(existing) => existing
+            .None => LedgerConservation {
+                ledger: acct.ledger,
+                account_count: 0,
+                total_debits_posted: WIDE_ZERO,
+                total_credits_posted: WIDE_ZERO,
+                total_debits_pending: WIDE_ZERO,
+                total_credits_pending: WIDE_ZERO,
+            }
+        }
+        let updated: LedgerConservation = LedgerConservation {
+            ledger: cur.ledger,
+            account_count: cur.account_count + 1,
+            total_debits_posted: WideSum.add_u128(cur.total_debits_posted, acct.debits_posted)?,
+            total_credits_posted: WideSum.add_u128(cur.total_credits_posted, acct.credits_posted)?,
+            total_debits_pending: WideSum.add_u128(cur.total_debits_pending, acct.debits_pending)?,
+            total_credits_pending: WideSum.add_u128(cur.total_credits_pending, acct.credits_pending)?,
+        }
+        by_ledger.insert(acct.ledger, updated)
     }
 
     let results: Vec<LedgerConservation> = []
@@ -323,10 +481,6 @@ pub fn Ledger.verify_invariants(l: Ledger) -> Vec<LedgerConservation> fails { Er
         if summary.total_debits_pending != summary.total_credits_pending {
             fail Error.ConservationViolation
         }
-        let expected_pending: U128 = pending_sums.lookup(lcode) ?? U128_ZERO
-        if summary.total_debits_pending != expected_pending {
-            fail Error.ConservationViolation
-        }
         results.push(summary)
     }
     results
@@ -335,6 +489,9 @@ pub fn Ledger.verify_invariants(l: Ledger) -> Vec<LedgerConservation> fails { Er
 priv fn validate_account_input(acct: Account) fails { Error } {
     if acct.id.is_zero() {
         fail Error.ZeroId
+    }
+    if acct.timestamp == 0 {
+        fail Error.ZeroTimestamp
     }
     if acct.ledger == 0u32 {
         fail Error.ZeroLedger
@@ -367,7 +524,14 @@ priv fn same_account_spec(a: Account, b: Account) -> bool {
     a.id == b.id && a.ledger == b.ledger && a.code == b.code && norm_a == norm_b
 }
 
-priv fn same_transfer_spec(a: Transfer, b: Transfer) -> bool {
+priv fn normalize_request(tx: Transfer) -> Transfer {
+    Transfer {
+        flags: TransferFlags.from_bits(tx.flags.bits & ~TRANSFER_FLAG_LINKED),
+        ..tx
+    }
+}
+
+priv fn same_transfer_request(a: Transfer, b: Transfer) -> bool {
     let norm_a: u16 = a.flags.bits & ~TRANSFER_FLAG_LINKED
     let norm_b: u16 = b.flags.bits & ~TRANSFER_FLAG_LINKED
     a.id == b.id
@@ -417,27 +581,31 @@ priv fn validate_transfer_flags(flags: TransferFlags, timeout: u64, pending_id: 
     }
 }
 
+/// Returns `true` when newly applied, `false` when matched as an idempotent duplicate replay.
 priv fn Ledger.apply_transfer_tracked(
     mut l: Ledger,
     tx: Transfer,
     mut undo_a: Vec<AccountUndo>,
     mut undo_p: Vec<PendingUndo>,
-    mut undo_t: Vec<U128>,
-) fails { Error } {
+    mut undo_t: Vec<TransferUndo>,
+) -> bool fails { Error } {
     if tx.id.is_zero() {
         fail Error.ZeroId
     }
+    if tx.timestamp == 0 {
+        fail Error.ZeroTimestamp
+    }
     validate_transfer_flags(tx.flags, tx.timeout, tx.pending_id)?
 
-    // Idempotent duplicate check (runs before timestamp monotonicity so exact replays succeed).
-    if l.transfers.lookup(tx.id) is .Some(existing) {
-        if same_transfer_spec(existing, tx) {
-            return
+    // Exact idempotent duplicate check against stored original request (handles capture, void, and balancing!).
+    if l.transfer_requests.lookup(tx.id) is .Some(orig_req) {
+        if same_transfer_request(orig_req, tx) {
+            return false
         }
         fail Error.TransferExistsDiff
     }
 
-    if tx.timestamp > 0 && tx.timestamp <= l.last_timestamp {
+    if tx.timestamp <= l.last_timestamp {
         fail Error.TimestampMustAdvance
     }
 
@@ -457,9 +625,9 @@ priv fn Ledger.apply_transfer_tracked(
         match status {
             .Posted => fail Error.PendingAlreadyPosted
             .Voided => fail Error.PendingAlreadyVoided
+            .Expired => fail Error.PendingExpired
             .Open => {}
         }
-        // Validate optional overriding fields match original pending transfer.
         if !tx.debit_account_id.is_zero() && tx.debit_account_id != pending_tx.debit_account_id {
             fail Error.PendingAccountMismatch
         }
@@ -472,12 +640,15 @@ priv fn Ledger.apply_transfer_tracked(
         if tx.code != 0u16 && tx.code != pending_tx.code {
             fail Error.PendingCodeMismatch
         }
-        // Deterministic timeout expiry check on POST_PENDING (VOID_PENDING always permitted).
+        // Strict half-open expiry window [pending.timestamp, pending.timestamp + timeout) on POST_PENDING.
         if tx.flags.is_post_pending() && pending_tx.timeout > 0 {
             let expiry: u64 = pending_tx.timestamp.checked_add(pending_tx.timeout) ?? std.u64.MAX
-            if tx.timestamp > expiry {
+            if tx.timestamp >= expiry {
                 fail Error.PendingExpired
             }
+        }
+        if tx.flags.is_void_pending() && !tx.amount.is_zero() && tx.amount != pending_tx.amount {
+            fail Error.InvalidVoidAmount
         }
 
         let debit_acct: Account = match l.accounts.lookup(pending_tx.debit_account_id) {
@@ -514,11 +685,18 @@ priv fn Ledger.apply_transfer_tracked(
             new_status = PendingStatus.Voided
         }
 
-        // Record undo entries before mutating maps.
+        // Combined representability invariant check.
+        let _ = U128.checked_add(new_debit.debits_posted, new_debit.debits_pending)?
+        let _ = U128.checked_add(new_credit.credits_posted, new_credit.credits_pending)?
+
         undo_a.push(AccountUndo { id: debit_acct.id, prev: .Some(debit_acct) })
         undo_a.push(AccountUndo { id: credit_acct.id, prev: .Some(credit_acct) })
         undo_p.push(PendingUndo { id: tx.pending_id, prev: .Some(status) })
-        undo_t.push(tx.id)
+        undo_t.push(TransferUndo {
+            id: tx.id,
+            prev_tx: l.transfers.lookup(tx.id),
+            prev_req: l.transfer_requests.lookup(tx.id),
+        })
 
         l.accounts.insert(new_debit.id, new_debit)
         l.accounts.insert(new_credit.id, new_credit)
@@ -536,10 +714,9 @@ priv fn Ledger.apply_transfer_tracked(
             timestamp: tx.timestamp,
         }
         l.transfers.insert(tx.id, stored_tx)
-        if tx.timestamp > l.last_timestamp {
-            l.last_timestamp = tx.timestamp
-        }
-        return
+        l.transfer_requests.insert(tx.id, normalize_request(tx))
+        l.last_timestamp = tx.timestamp
+        return true
     }
 
     // Standard posted or two-phase PENDING transfer path.
@@ -570,14 +747,19 @@ priv fn Ledger.apply_transfer_tracked(
         fail Error.LedgerMismatch
     }
 
-    // Apply optional balancing caps.
     let eff_amount: U128 = tx.amount
     if tx.flags.is_balancing_debit() {
         let avail: U128 = debit_acct.available_credit()?
+        if !tx.amount.is_zero() && avail.is_zero() {
+            fail Error.ExceedsCredits
+        }
         eff_amount = U128.min(eff_amount, avail)
     }
     if tx.flags.is_balancing_credit() {
         let avail: U128 = credit_acct.available_debit()?
+        if !tx.amount.is_zero() && avail.is_zero() {
+            fail Error.ExceedsDebits
+        }
         eff_amount = U128.min(eff_amount, avail)
     }
 
@@ -591,28 +773,28 @@ priv fn Ledger.apply_transfer_tracked(
         new_credit.credits_posted = U128.checked_add(credit_acct.credits_posted, eff_amount)?
     }
 
-    // Enforce balance invariants on both accounts.
-    if new_debit.flags.debits_must_not_exceed_credits() {
-        let total_debits: U128 = U128.checked_add(new_debit.debits_posted, new_debit.debits_pending)?
-        if total_debits > new_debit.credits_posted {
-            fail Error.ExceedsCredits
-        }
+    // ALWAYS enforce representability of posted + pending on BOTH accounts (prevents uncapturable holds!).
+    let total_debits: U128 = U128.checked_add(new_debit.debits_posted, new_debit.debits_pending)?
+    let total_credits: U128 = U128.checked_add(new_credit.credits_posted, new_credit.credits_pending)?
+
+    if new_debit.flags.debits_must_not_exceed_credits() && total_debits > new_debit.credits_posted {
+        fail Error.ExceedsCredits
     }
-    if new_credit.flags.credits_must_not_exceed_debits() {
-        let total_credits: U128 = U128.checked_add(new_credit.credits_posted, new_credit.credits_pending)?
-        if total_credits > new_credit.debits_posted {
-            fail Error.ExceedsDebits
-        }
+    if new_credit.flags.credits_must_not_exceed_debits() && total_credits > new_credit.debits_posted {
+        fail Error.ExceedsDebits
     }
 
-    // Commit state mutations with undo tracking.
     undo_a.push(AccountUndo { id: debit_acct.id, prev: .Some(debit_acct) })
     undo_a.push(AccountUndo { id: credit_acct.id, prev: .Some(credit_acct) })
     if tx.flags.is_pending() {
         undo_p.push(PendingUndo { id: tx.id, prev: l.pending_states.lookup(tx.id) })
         l.pending_states.insert(tx.id, PendingStatus.Open)
     }
-    undo_t.push(tx.id)
+    undo_t.push(TransferUndo {
+        id: tx.id,
+        prev_tx: l.transfers.lookup(tx.id),
+        prev_req: l.transfer_requests.lookup(tx.id),
+    })
 
     l.accounts.insert(new_debit.id, new_debit)
     l.accounts.insert(new_credit.id, new_credit)
@@ -622,16 +804,16 @@ priv fn Ledger.apply_transfer_tracked(
         ..tx
     }
     l.transfers.insert(tx.id, stored)
-    if tx.timestamp > l.last_timestamp {
-        l.last_timestamp = tx.timestamp
-    }
+    l.transfer_requests.insert(tx.id, normalize_request(tx))
+    l.last_timestamp = tx.timestamp
+    true
 }
 
 priv fn rollback_transfers(
     mut l: Ledger,
     undo_a: Vec<AccountUndo>,
     undo_p: Vec<PendingUndo>,
-    undo_t: Vec<U128>,
+    undo_t: Vec<TransferUndo>,
     saved_ts: u64,
 ) {
     let ia: u64 = undo_a.len()
@@ -655,7 +837,15 @@ priv fn rollback_transfers(
     let it: u64 = undo_t.len()
     while it > 0 {
         it -= 1
-        let _ = l.transfers.remove(undo_t[it])
+        let e: TransferUndo = undo_t[it]
+        match e.prev_tx {
+            .Some(old) => { l.transfers.insert(e.id, old) }
+            .None => { let _ = l.transfers.remove(e.id) }
+        }
+        match e.prev_req {
+            .Some(old) => { l.transfer_requests.insert(e.id, old) }
+            .None => { let _ = l.transfer_requests.remove(e.id) }
+        }
     }
     l.last_timestamp = saved_ts
 }

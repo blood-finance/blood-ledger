@@ -22,14 +22,14 @@ If any function or transitive dependency attempts to touch `.Net`, `.Fs`, `.Cloc
 
 ## Features (`v0.1.0`)
 
-- **Exact 128-bit unsigned arithmetic (`U128`):** Zero IEEE-754 floats; checked overflow/underflow; exact base-10 `std.Show` formatting.
-- **Strict double-entry conservation:** Every transfer debits one account and credits a distinct account on the same `ledger: u32`, with global invariant verification (`Ledger.verify_invariants()`).
-- **Account balance guards:** `ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS`, `ACCOUNT_FLAG_CREDITS_MUST_NOT_EXCEED_DEBITS`, and `ACCOUNT_FLAG_CLOSED`.
-- **Atomic linked chains (`LINKED`):** TigerBeetle-style all-or-nothing batches with $O(\text{chain\_len})$ undo-log rollback on failure.
-- **Two-phase pending holds:** `TRANSFER_FLAG_PENDING`, `TRANSFER_FLAG_POST_PENDING` (with partial capture), `TRANSFER_FLAG_VOID_PENDING`, and deterministic caller-supplied timeout expiry.
-- **Balancing transfers:** `TRANSFER_FLAG_BALANCING_DEBIT` / `TRANSFER_FLAG_BALANCING_CREDIT` cap transfer amounts to available balance automatically.
-- **Idempotency:** Identical duplicate accounts/transfers replay cleanly; conflicting payloads fail with `AccountExistsDiff` / `TransferExistsDiff`.
-- **Pure binary WAL frame codec (`wal.blood`):** Self-framing `BLWL` records with IEEE 802.3 CRC-32 (`crc32_ieee`, verified against `zlib.crc32` with `@budget(max_heap_allocs: 0)`), distinguishing crash torn-tail writes from mid-stream bit-flip corruption — zero `.Fs` dependency, ready to be wrapped by durable storage servers such as [`tigerblood`](https://github.com/blood-finance/tigerblood).
+- **Exact 128-bit unsigned arithmetic (`U128`):** Zero IEEE-754 floats; checked overflow/underflow; exact base-10 `std.Show` formatting; combined `posted + pending <= U128_MAX` representability enforcement and 192-bit `WideSum` invariant verification.
+- **Strict double-entry conservation:** Every transfer debits one account and credits a distinct account on the same `ledger: u32`, with global + per-account pending attribution verification (`Ledger.verify_invariants()`).
+- **Account balance guards & lifecycle:** `ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS`, `ACCOUNT_FLAG_CREDITS_MUST_NOT_EXCEED_DEBITS`, `ACCOUNT_FLAG_CLOSED`, and `Ledger.close_account(id, timestamp)`.
+- **Atomic linked chains (`LINKED`):** TigerBeetle-style all-or-nothing batches with $O(\text{chain\_len})$ undo-log rollback on failure; standalone `LINKED` calls rejected with `LinkedEventChainOpen`.
+- **Two-phase pending holds:** `TRANSFER_FLAG_PENDING`, `TRANSFER_FLAG_POST_PENDING` (with partial capture), `TRANSFER_FLAG_VOID_PENDING`, strict half-open `[timestamp, timestamp + timeout)` expiry, and deterministic `Ledger.expire_pending(now_timestamp)` hold-release sweeps.
+- **Balancing transfers:** `TRANSFER_FLAG_BALANCING_DEBIT` / `TRANSFER_FLAG_BALANCING_CREDIT` cap transfer amounts to available balance automatically (rejecting non-zero requests when available balance is zero).
+- **Strict monotonicity & exact idempotency:** Rejects `timestamp == 0`; identical retries across standard, capture, void, and capped balancing transfers replay cleanly against stored original requests while conflicting payloads fail with `AccountExistsDiff` / `TransferExistsDiff`.
+- **Hardened chained binary WAL codec (`wal.blood`, v2):** Self-framing `BLWL` records with monotonic `seq`, `prev_crc` hash chaining, IEEE 802.3 CRC-32 (`@budget(max_heap_allocs: 0)`), and atomic batch frames (`WAL_KIND_ACCOUNT_BATCH` / `WAL_KIND_TRANSFER_BATCH`) preserving linked chains across crash recovery — distinguishing truncated/zeroed tails from mid-stream length or CRC corruption with zero `.Fs` dependency.
 
 ## Install
 
@@ -92,9 +92,9 @@ blood bench --samples 15 --min-ms 150
 
 | Benchmark | Median | p95 | Peak RSS | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| `blood_ledger.bench_post_batch_100` | **6,036 ns/iter** | 6,066 ns/iter | 2.0 MiB | Fresh ledger + 2 accounts + 100 double-entry transfers (~16.5M transfers/sec in-memory) |
-| `blood_ledger.bench_two_phase_50` | **7,918 ns/iter** | 7,987 ns/iter | 2.0 MiB | 50 two-phase pending hold + partial capture cycles (100 ops/iter) |
-| `blood_ledger.bench_wal_roundtrip_100` | **35,192 ns/iter** | 35,645 ns/iter | 1.9 MiB | Encode + IEEE CRC-32 + decode + CRC-32 verify 100 WAL frames (~2.84M frames/sec) |
+| `blood_ledger.bench_post_batch_100` | **7,901 ns/iter** | 8,707 ns/iter | 2.1 MiB | Fresh ledger + 2 accounts + 100 double-entry transfers (~12.6M transfers/sec in-memory) |
+| `blood_ledger.bench_two_phase_50` | **9,914 ns/iter** | 10,552 ns/iter | 2.0 MiB | 50 two-phase pending hold + partial capture cycles (100 ops/iter) |
+| `blood_ledger.bench_wal_roundtrip_100` | **41,510 ns/iter** | 42,246 ns/iter | 1.9 MiB | Chained `seq`/`prev_crc` encode + IEEE CRC-32 + decode + verify 100 WAL frames (~2.41M frames/sec) |
 
 ## License
 

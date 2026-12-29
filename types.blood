@@ -182,6 +182,30 @@ pub enum PendingStatus {
     Open
     Posted
     Voided
+    Expired
+}
+
+/// 192-bit wide unsigned sum used by `Ledger.verify_invariants` so ledger-wide totals
+/// never overflow even when multiple accounts hold up to `U128_MAX`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct WideSum {
+    pub hi2: u64
+    pub hi: u64
+    pub lo: u64
+}
+
+pub const WIDE_ZERO: WideSum = WideSum { hi2: 0, hi: 0, lo: 0 }
+
+pub fn WideSum.add_u128(s: WideSum, v: U128) -> WideSum fails { Error } {
+    let lo: u64 = s.lo.wrapping_add(v.lo)
+    let c0: u64 = if lo < s.lo { 1 } else { 0 }
+    let hi_a: u64 = s.hi.wrapping_add(v.hi)
+    let c1a: u64 = if hi_a < s.hi { 1 } else { 0 }
+    let hi: u64 = hi_a.wrapping_add(c0)
+    let c1b: u64 = if hi < hi_a { 1 } else { 0 }
+    let c1: u64 = c1a + c1b
+    let hi2: u64 = s.hi2.checked_add(c1) catch { _ => fail Error.Overflow }
+    WideSum { hi2, hi, lo }
 }
 
 /// Per-ledger double-entry conservation summary returned by `Ledger.verify_invariants`.
@@ -189,16 +213,17 @@ pub enum PendingStatus {
 pub struct LedgerConservation {
     pub ledger: u32
     pub account_count: u64
-    pub total_debits_posted: U128
-    pub total_credits_posted: U128
-    pub total_debits_pending: U128
-    pub total_credits_pending: U128
+    pub total_debits_posted: WideSum
+    pub total_credits_posted: WideSum
+    pub total_debits_pending: WideSum
+    pub total_credits_pending: WideSum
 }
 
 /// Recoverable domain and WAL errors.
 @derive(Copy, Eq, Show)
 pub enum Error {
     ZeroId
+    ZeroTimestamp
     ZeroLedger
     ZeroCode
     AccountExistsDiff
@@ -222,6 +247,7 @@ pub enum Error {
     PendingCodeMismatch
     InvalidFlags
     InvalidTimeout
+    InvalidVoidAmount
     LinkedEventFailed
     LinkedEventChainOpen
     TimestampMustAdvance
@@ -229,6 +255,7 @@ pub enum Error {
     ConservationViolation
     CorruptWalFrame
     InvalidWalChecksum
+    InvalidWalSequence
     TruncatedWalFrame
     UnsupportedWalVersion
 }

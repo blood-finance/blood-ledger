@@ -1,35 +1,53 @@
 namespace blood_ledger
 
-/// Binary Write-Ahead Log (WAL) frame magic: "BLWL".
+/// Binary Write-Ahead Log (WAL) frame magic: "BLWL" (version 2 — chained sequence & atomic batch support).
 pub const WAL_MAGIC: [u8; 4] = b"BLWL"
-pub const WAL_VERSION: u8 = 1
-pub const WAL_HEADER_LEN: u64 = 12
+pub const WAL_VERSION: u8 = 2
+/// Header layout (24 bytes):
+/// `[magic: 4B][version: 1B][kind: 1B][reserved: 2B][seq: u64 LE][prev_crc: u32 LE][payload_len: u32 LE]`
+pub const WAL_HEADER_LEN: u64 = 24
 pub const WAL_TRAILER_LEN: u64 = 4
 pub const WAL_ACCOUNT_PAYLOAD_LEN: u64 = 32
-pub const WAL_TRANSFER_PAYLOAD_LEN: u64 = 96
+pub const WAL_TRANSFER_PAYLOAD_LEN: u64 = 104
+pub const WAL_CLOSE_ACCOUNT_PAYLOAD_LEN: u64 = 24
+pub const WAL_EXPIRE_PENDING_PAYLOAD_LEN: u64 = 8
+pub const WAL_MAX_BATCH_ITEMS: u64 = 4_096
 
 pub const WAL_KIND_ACCOUNT: u8 = 1
 pub const WAL_KIND_TRANSFER: u8 = 2
+pub const WAL_KIND_ACCOUNT_BATCH: u8 = 3
+pub const WAL_KIND_TRANSFER_BATCH: u8 = 4
+pub const WAL_KIND_CLOSE_ACCOUNT: u8 = 5
+pub const WAL_KIND_EXPIRE_PENDING: u8 = 6
 
-/// Decoded WAL record. Pure data; zero filesystem capabilities.
-@derive(Copy, Eq, Show)
+/// Decoded atomic WAL record. Pure data; zero filesystem capabilities.
+@derive(Eq, Show)
 pub enum WalRecord {
     CreateAccount(Account)
     PostTransfer(Transfer)
+    CreateAccountBatch(Vec<Account>)
+    PostTransferBatch(Vec<Transfer>)
+    CloseAccount { id: U128, timestamp: u64 }
+    ExpirePending { now_timestamp: u64 }
 }
 
-/// Decoded frame plus the next byte offset into the WAL stream.
-@derive(Copy, Eq, Show)
+/// Decoded frame plus sequence number, frame CRC-32, and next byte offset.
+@derive(Eq, Show)
 pub struct DecodedFrame {
+    pub seq: u64
+    pub prev_crc: u32
+    pub crc: u32
     pub record: WalRecord
     pub next_offset: u64
 }
 
-/// Result of decoding a WAL prefix, stopping cleanly at a torn tail if `allow_torn_tail` is true.
+/// Result of scanning a WAL prefix with strict sequence & prev-CRC chain verification.
 @derive(Eq, Show)
 pub struct ReplayScan {
     pub records: Vec<WalRecord>
     pub valid_bytes: u64
+    pub last_seq: u64
+    pub last_crc: u32
     pub had_torn_tail: bool
 }
 
@@ -55,34 +73,25 @@ priv fn load_u64_le_wal(data: [u8], at: u64) -> u64 {
         | (data[at + 7].to_u64() << 56)
 }
 
-/// Appends a framed, CRC32-protected `CreateAccount` WAL record into `out`.
-pub fn encode_account_frame(acct: Account, mut out: std.bytes.Bytes) {
-    let start: u64 = out.len()
-    out.push_bytes(WAL_MAGIC)
-    out.push_byte(WAL_VERSION)
-    out.push_byte(WAL_KIND_ACCOUNT)
-    out.push_u16_le(0u16)
-    out.push_u32_le(WAL_ACCOUNT_PAYLOAD_LEN.to_u32())
-    // Payload (32 bytes): id(16) + ledger(4) + code(2) + flags(2) + timestamp(8)
+priv fn encode_account_body(acct: Account, mut out: std.bytes.Bytes) fails { Error } {
+    validate_account_input(acct)?
     U128.write_le_into(acct.id, mut out)
     out.push_u32_le(acct.ledger)
     out.push_u16_le(acct.code)
     out.push_u16_le(acct.flags.bits)
     out.push_u64_le(acct.timestamp)
-    let end: u64 = out.len()
-    let crc: u32 = crc32_ieee(out.view_range(start, end))
-    out.push_u32_le(crc)
 }
 
-/// Appends a framed, CRC32-protected `PostTransfer` WAL record into `out`.
-pub fn encode_transfer_frame(tx: Transfer, mut out: std.bytes.Bytes) {
-    let start: u64 = out.len()
-    out.push_bytes(WAL_MAGIC)
-    out.push_byte(WAL_VERSION)
-    out.push_byte(WAL_KIND_TRANSFER)
-    out.push_u16_le(0u16)
-    out.push_u32_le(WAL_TRANSFER_PAYLOAD_LEN.to_u32())
-    // Payload (96 bytes): id(16)+debit(16)+credit(16)+amount(16)+pending_id(16)+ledger(4)+code(2)+flags(2)+timeout(8)+timestamp(8) ... wait 5*16=80 + 4+2+2=88 + 16=104!
+priv fn decode_account_body(data: [u8], at: u64) -> Account fails { Error } {
+    let id: U128 = U128.read_le(data, at)?
+    let ledger: u32 = load_u32_le(data, at + 16)
+    let code: u16 = load_u16_le(data, at + 20)
+    let flags: AccountFlags = AccountFlags.from_bits(load_u16_le(data, at + 22))
+    let timestamp: u64 = load_u64_le_wal(data, at + 24)
+    Account.new(id, ledger, code, flags, timestamp)
+}
+
+priv fn encode_transfer_body(tx: Transfer, mut out: std.bytes.Bytes) {
     U128.write_le_into(tx.id, mut out)
     U128.write_le_into(tx.debit_account_id, mut out)
     U128.write_le_into(tx.credit_account_id, mut out)
@@ -93,22 +102,186 @@ pub fn encode_transfer_frame(tx: Transfer, mut out: std.bytes.Bytes) {
     out.push_u16_le(tx.flags.bits)
     out.push_u64_le(tx.timeout)
     out.push_u64_le(tx.timestamp)
-    let end: u64 = out.len()
-    // Patch exact payload length (104 bytes) into header.
-    let payload_len: u32 = (end - start - WAL_HEADER_LEN).to_u32()
-    let mut_hdr: [u8] = out.slice_mut(start + 8, start + 12)
-    mut_hdr[0] = (payload_len & 0xFFu32).to_u8()
-    mut_hdr[1] = ((payload_len >> 8) & 0xFFu32).to_u8()
-    mut_hdr[2] = ((payload_len >> 16) & 0xFFu32).to_u8()
-    mut_hdr[3] = ((payload_len >> 24) & 0xFFu32).to_u8()
-    let crc: u32 = crc32_ieee(out.view_range(start, end))
-    out.push_u32_le(crc)
 }
 
-/// Decodes one WAL frame starting at `offset`.
-/// Distinguishes `TruncatedWalFrame` (torn tail write) from `InvalidWalChecksum` / `CorruptWalFrame`.
+priv fn decode_transfer_body(data: [u8], at: u64) -> Transfer fails { Error } {
+    let id: U128 = U128.read_le(data, at)?
+    let debit_account_id: U128 = U128.read_le(data, at + 16)?
+    let credit_account_id: U128 = U128.read_le(data, at + 32)?
+    let amount: U128 = U128.read_le(data, at + 48)?
+    let pending_id: U128 = U128.read_le(data, at + 64)?
+    let ledger: u32 = load_u32_le(data, at + 80)
+    let code: u16 = load_u16_le(data, at + 84)
+    let flags: TransferFlags = TransferFlags.from_bits(load_u16_le(data, at + 86))
+    let timeout: u64 = load_u64_le_wal(data, at + 88)
+    let timestamp: u64 = load_u64_le_wal(data, at + 96)
+    Transfer {
+        id,
+        debit_account_id,
+        credit_account_id,
+        amount,
+        pending_id,
+        ledger,
+        code,
+        flags,
+        timeout,
+        timestamp,
+    }
+}
+
+priv fn finish_frame(start: u64, mut out: std.bytes.Bytes) -> u32 {
+    let end: u64 = out.len()
+    let crc: u32 = crc32_ieee(out.view_range(start, end))
+    out.push_u32_le(crc)
+    crc
+}
+
+priv fn push_wal_header(kind: u8, seq: u64, prev_crc: u32, payload_len: u32, mut out: std.bytes.Bytes) {
+    out.push_bytes(WAL_MAGIC)
+    out.push_byte(WAL_VERSION)
+    out.push_byte(kind)
+    out.push_u16_le(0u16)
+    out.push_u64_le(seq)
+    out.push_u32_le(prev_crc)
+    out.push_u32_le(payload_len)
+}
+
+/// Appends a single validated, CRC32-chained `CreateAccount` WAL frame. Returns its CRC-32.
+/// Rejects accounts with non-zero initial balances or `LINKED` flag so WAL and direct execution match.
+pub fn encode_account_frame(acct: Account, seq: u64, prev_crc: u32, mut out: std.bytes.Bytes) -> u32 fails { Error } {
+    if acct.flags.is_linked() {
+        fail Error.LinkedEventChainOpen
+    }
+    validate_account_input(acct)?
+    let start: u64 = out.len()
+    push_wal_header(WAL_KIND_ACCOUNT, seq, prev_crc, WAL_ACCOUNT_PAYLOAD_LEN.to_u32(), mut out)
+    encode_account_body(acct, mut out)?
+    finish_frame(start, mut out)
+}
+
+/// Appends a single CRC32-chained `PostTransfer` WAL frame. Returns its CRC-32.
+/// Rejects standalone `LINKED` transfers — use `encode_transfer_batch_frame` for linked chains.
+pub fn encode_transfer_frame(tx: Transfer, seq: u64, prev_crc: u32, mut out: std.bytes.Bytes) -> u32 fails { Error } {
+    if tx.flags.is_linked() {
+        fail Error.LinkedEventChainOpen
+    }
+    let start: u64 = out.len()
+    push_wal_header(WAL_KIND_TRANSFER, seq, prev_crc, WAL_TRANSFER_PAYLOAD_LEN.to_u32(), mut out)
+    encode_transfer_body(tx, mut out)
+    finish_frame(start, mut out)
+}
+
+/// Appends an atomic account-creation batch (preserving `LINKED` chains under a single CRC-32 frame).
+pub fn encode_account_batch_frame(
+    batch: [Account],
+    seq: u64,
+    prev_crc: u32,
+    mut out: std.bytes.Bytes,
+) -> u32 fails { Error } {
+    if batch.len() == 0 || batch.len() > WAL_MAX_BATCH_ITEMS {
+        fail Error.CorruptWalFrame
+    }
+    if batch[batch.len() - 1].flags.is_linked() {
+        fail Error.LinkedEventChainOpen
+    }
+    for i in 0..batch.len() {
+        validate_account_input(batch[i])?
+    }
+    let payload_len: u64 = 4 + batch.len() * WAL_ACCOUNT_PAYLOAD_LEN
+    let start: u64 = out.len()
+    push_wal_header(WAL_KIND_ACCOUNT_BATCH, seq, prev_crc, payload_len.to_u32(), mut out)
+    out.push_u32_le(batch.len().to_u32())
+    for i in 0..batch.len() {
+        encode_account_body(batch[i], mut out)?
+    }
+    finish_frame(start, mut out)
+}
+
+/// Appends an atomic transfer batch (preserving `LINKED` chains under a single CRC-32 frame).
+pub fn encode_transfer_batch_frame(
+    batch: [Transfer],
+    seq: u64,
+    prev_crc: u32,
+    mut out: std.bytes.Bytes,
+) -> u32 fails { Error } {
+    if batch.len() == 0 || batch.len() > WAL_MAX_BATCH_ITEMS {
+        fail Error.CorruptWalFrame
+    }
+    if batch[batch.len() - 1].flags.is_linked() {
+        fail Error.LinkedEventChainOpen
+    }
+    let payload_len: u64 = 4 + batch.len() * WAL_TRANSFER_PAYLOAD_LEN
+    let start: u64 = out.len()
+    push_wal_header(WAL_KIND_TRANSFER_BATCH, seq, prev_crc, payload_len.to_u32(), mut out)
+    out.push_u32_le(batch.len().to_u32())
+    for i in 0..batch.len() {
+        encode_transfer_body(batch[i], mut out)
+    }
+    finish_frame(start, mut out)
+}
+
+/// Appends a deterministic `CloseAccount` WAL frame.
+pub fn encode_close_account_frame(
+    id: U128,
+    timestamp: u64,
+    seq: u64,
+    prev_crc: u32,
+    mut out: std.bytes.Bytes,
+) -> u32 fails { Error } {
+    if id.is_zero() { fail Error.ZeroId }
+    if timestamp == 0 { fail Error.ZeroTimestamp }
+    let start: u64 = out.len()
+    push_wal_header(WAL_KIND_CLOSE_ACCOUNT, seq, prev_crc, WAL_CLOSE_ACCOUNT_PAYLOAD_LEN.to_u32(), mut out)
+    U128.write_le_into(id, mut out)
+    out.push_u64_le(timestamp)
+    finish_frame(start, mut out)
+}
+
+/// Appends a deterministic `ExpirePending` sweep WAL frame.
+pub fn encode_expire_pending_frame(
+    now_timestamp: u64,
+    seq: u64,
+    prev_crc: u32,
+    mut out: std.bytes.Bytes,
+) -> u32 fails { Error } {
+    if now_timestamp == 0 { fail Error.ZeroTimestamp }
+    let start: u64 = out.len()
+    push_wal_header(WAL_KIND_EXPIRE_PENDING, seq, prev_crc, WAL_EXPIRE_PENDING_PAYLOAD_LEN.to_u32(), mut out)
+    out.push_u64_le(now_timestamp)
+    finish_frame(start, mut out)
+}
+
+/// Validates `kind` and declared `payload_len` BEFORE any buffer-size truncation check so a
+/// corrupted length byte mid-stream is caught as `CorruptWalFrame` rather than mistaken for a torn tail.
+priv fn validate_kind_and_len(kind: u8, payload_len: u64) fails { Error } {
+    if kind == WAL_KIND_ACCOUNT {
+        if payload_len != WAL_ACCOUNT_PAYLOAD_LEN { fail Error.CorruptWalFrame }
+    } else if kind == WAL_KIND_TRANSFER {
+        if payload_len != WAL_TRANSFER_PAYLOAD_LEN { fail Error.CorruptWalFrame }
+    } else if kind == WAL_KIND_CLOSE_ACCOUNT {
+        if payload_len != WAL_CLOSE_ACCOUNT_PAYLOAD_LEN { fail Error.CorruptWalFrame }
+    } else if kind == WAL_KIND_EXPIRE_PENDING {
+        if payload_len != WAL_EXPIRE_PENDING_PAYLOAD_LEN { fail Error.CorruptWalFrame }
+    } else if kind == WAL_KIND_ACCOUNT_BATCH {
+        if payload_len < 4 + WAL_ACCOUNT_PAYLOAD_LEN { fail Error.CorruptWalFrame }
+        let body: u64 = payload_len - 4
+        if (body % WAL_ACCOUNT_PAYLOAD_LEN) != 0 || (body / WAL_ACCOUNT_PAYLOAD_LEN) > WAL_MAX_BATCH_ITEMS {
+            fail Error.CorruptWalFrame
+        }
+    } else if kind == WAL_KIND_TRANSFER_BATCH {
+        if payload_len < 4 + WAL_TRANSFER_PAYLOAD_LEN { fail Error.CorruptWalFrame }
+        let body: u64 = payload_len - 4
+        if (body % WAL_TRANSFER_PAYLOAD_LEN) != 0 || (body / WAL_TRANSFER_PAYLOAD_LEN) > WAL_MAX_BATCH_ITEMS {
+            fail Error.CorruptWalFrame
+        }
+    } else {
+        fail Error.CorruptWalFrame
+    }
+}
+
+/// Decodes one WAL frame starting at `offset` (overflow-safe bounds checks).
 pub fn decode_frame(data: [u8], offset: u64) -> DecodedFrame fails { Error } {
-    if offset + WAL_HEADER_LEN > data.len() {
+    if offset > data.len() || data.len() - offset < WAL_HEADER_LEN {
         fail Error.TruncatedWalFrame
     }
     if data[offset] != WAL_MAGIC[0]
@@ -127,81 +300,110 @@ pub fn decode_frame(data: [u8], offset: u64) -> DecodedFrame fails { Error } {
     if reserved != 0u16 {
         fail Error.CorruptWalFrame
     }
-    let payload_len: u64 = load_u32_le(data, offset + 8).to_u64()
+    let seq: u64 = load_u64_le_wal(data, offset + 8)
+    let prev_crc: u32 = load_u32_le(data, offset + 16)
+    let payload_len: u64 = load_u32_le(data, offset + 20).to_u64()
+
+    // Validate kind + exact payload_len BEFORE bounds check so mid-stream length corruption fails hard!
+    validate_kind_and_len(kind, payload_len)?
+
+    let rem_after_hdr: u64 = data.len() - offset - WAL_HEADER_LEN
+    if rem_after_hdr < payload_len + WAL_TRAILER_LEN {
+        fail Error.TruncatedWalFrame
+    }
     let body_start: u64 = offset + WAL_HEADER_LEN
     let body_end: u64 = body_start + payload_len
     let frame_end: u64 = body_end + WAL_TRAILER_LEN
-    if frame_end > data.len() {
-        fail Error.TruncatedWalFrame
-    }
+
     let want_crc: u32 = load_u32_le(data, body_end)
     let got_crc: u32 = crc32_ieee(data[offset..body_end])
     if got_crc != want_crc {
         fail Error.InvalidWalChecksum
     }
+
     if kind == WAL_KIND_ACCOUNT {
-        if payload_len != WAL_ACCOUNT_PAYLOAD_LEN {
-            fail Error.CorruptWalFrame
-        }
-        let id: U128 = U128.read_le(data, body_start)?
-        let ledger: u32 = load_u32_le(data, body_start + 16)
-        let code: u16 = load_u16_le(data, body_start + 20)
-        let flags: AccountFlags = AccountFlags.from_bits(load_u16_le(data, body_start + 22))
-        let timestamp: u64 = load_u64_le_wal(data, body_start + 24)
-        let acct: Account = Account.new(id, ledger, code, flags, timestamp)
-        DecodedFrame { record: WalRecord.CreateAccount(acct), next_offset: frame_end }
-    } else if kind == WAL_KIND_TRANSFER {
-        if payload_len != 104 {
-            fail Error.CorruptWalFrame
-        }
-        let id: U128 = U128.read_le(data, body_start)?
-        let debit_account_id: U128 = U128.read_le(data, body_start + 16)?
-        let credit_account_id: U128 = U128.read_le(data, body_start + 32)?
-        let amount: U128 = U128.read_le(data, body_start + 48)?
-        let pending_id: U128 = U128.read_le(data, body_start + 64)?
-        let ledger: u32 = load_u32_le(data, body_start + 80)
-        let code: u16 = load_u16_le(data, body_start + 84)
-        let flags: TransferFlags = TransferFlags.from_bits(load_u16_le(data, body_start + 86))
-        let timeout: u64 = load_u64_le_wal(data, body_start + 88)
-        let timestamp: u64 = load_u64_le_wal(data, body_start + 96)
-        let tx: Transfer = Transfer {
-            id,
-            debit_account_id,
-            credit_account_id,
-            amount,
-            pending_id,
-            ledger,
-            code,
-            flags,
-            timeout,
-            timestamp,
-        }
-        DecodedFrame { record: WalRecord.PostTransfer(tx), next_offset: frame_end }
-    } else {
-        fail Error.CorruptWalFrame
+        let acct: Account = decode_account_body(data, body_start)?
+        return DecodedFrame { seq, prev_crc, crc: want_crc, record: WalRecord.CreateAccount(acct), next_offset: frame_end }
     }
+    if kind == WAL_KIND_TRANSFER {
+        let tx: Transfer = decode_transfer_body(data, body_start)?
+        return DecodedFrame { seq, prev_crc, crc: want_crc, record: WalRecord.PostTransfer(tx), next_offset: frame_end }
+    }
+    if kind == WAL_KIND_ACCOUNT_BATCH {
+        let count: u64 = load_u32_le(data, body_start).to_u64()
+        if count == 0 || 4 + count * WAL_ACCOUNT_PAYLOAD_LEN != payload_len {
+            fail Error.CorruptWalFrame
+        }
+        let accts: Vec<Account> = Vec.with_capacity(count)
+        for i in 0..count {
+            accts.push(decode_account_body(data, body_start + 4 + i * WAL_ACCOUNT_PAYLOAD_LEN)?)
+        }
+        return DecodedFrame { seq, prev_crc, crc: want_crc, record: WalRecord.CreateAccountBatch(accts), next_offset: frame_end }
+    }
+    if kind == WAL_KIND_TRANSFER_BATCH {
+        let count: u64 = load_u32_le(data, body_start).to_u64()
+        if count == 0 || 4 + count * WAL_TRANSFER_PAYLOAD_LEN != payload_len {
+            fail Error.CorruptWalFrame
+        }
+        let txs: Vec<Transfer> = Vec.with_capacity(count)
+        for i in 0..count {
+            txs.push(decode_transfer_body(data, body_start + 4 + i * WAL_TRANSFER_PAYLOAD_LEN)?)
+        }
+        return DecodedFrame { seq, prev_crc, crc: want_crc, record: WalRecord.PostTransferBatch(txs), next_offset: frame_end }
+    }
+    if kind == WAL_KIND_CLOSE_ACCOUNT {
+        let id: U128 = U128.read_le(data, body_start)?
+        let timestamp: u64 = load_u64_le_wal(data, body_start + 16)
+        return DecodedFrame { seq, prev_crc, crc: want_crc, record: WalRecord.CloseAccount { id, timestamp }, next_offset: frame_end }
+    }
+    if kind == WAL_KIND_EXPIRE_PENDING {
+        let now_timestamp: u64 = load_u64_le_wal(data, body_start)
+        return DecodedFrame { seq, prev_crc, crc: want_crc, record: WalRecord.ExpirePending { now_timestamp }, next_offset: frame_end }
+    }
+    fail Error.CorruptWalFrame
 }
 
-/// Scans a WAL byte stream from byte 0. When `allow_torn_tail` is true, stops cleanly on a
-/// truncated trailing frame (crash recovery boundary) while still rejecting mid-stream corruption.
+priv fn is_all_zero_tail(data: [u8], offset: u64) -> bool {
+    if offset >= data.len() { return false }
+    for i in offset..data.len() {
+        if data[i] != 0u8 { return false }
+    }
+    true
+}
+
+/// Scans a chained WAL byte stream from byte 0 verifying monotonic `seq` (`1, 2, 3, ...`) and
+/// `prev_crc` hash chaining.
+///
+/// When `allow_torn_tail` is true:
+/// - An incomplete trailing frame (`TruncatedWalFrame`) or an all-zero preallocated tail is reported
+///   as `had_torn_tail: true` and stops cleanly at `valid_bytes`.
+/// - Any complete frame with a bad CRC-32 (`InvalidWalChecksum`), corrupted header/length
+///   (`CorruptWalFrame`), or broken sequence/chain (`InvalidWalSequence`) ALWAYS fails hard so
+///   committed history is never silently dropped.
 pub fn scan_wal(data: [u8], allow_torn_tail: bool) -> ReplayScan fails { Error } {
     let records: Vec<WalRecord> = []
     let offset: u64 = 0
+    let expected_seq: u64 = 1
+    let prev_crc: u32 = 0u32
     let had_torn_tail: bool = false
+
     while offset < data.len() {
+        if allow_torn_tail && is_all_zero_tail(data, offset) {
+            had_torn_tail = true
+            break
+        }
         let decoded: Result<DecodedFrame, Error> = try decode_frame(data, offset)
         match decoded {
             .Ok(frame) => {
-                records.push(frame.record)
+                if frame.seq != expected_seq || frame.prev_crc != prev_crc {
+                    fail Error.InvalidWalSequence
+                }
+                records.push(frame.record.clone())
                 offset = frame.next_offset
+                expected_seq += 1
+                prev_crc = frame.crc
             }
             .Err(Error.TruncatedWalFrame) if allow_torn_tail => {
-                had_torn_tail = true
-                break
-            }
-            .Err(Error.InvalidWalChecksum) if allow_torn_tail && is_final_frame_region(data, offset) => {
-                // A partially flushed tail frame whose header arrived before power loss fails CRC;
-                // callers requiring strict corruption detection pass `allow_torn_tail: false`.
                 had_torn_tail = true
                 break
             }
@@ -210,14 +412,11 @@ pub fn scan_wal(data: [u8], allow_torn_tail: bool) -> ReplayScan fails { Error }
             }
         }
     }
-    ReplayScan { records, valid_bytes: offset, had_torn_tail }
-}
-
-priv fn is_final_frame_region(data: [u8], offset: u64) -> bool {
-    if offset + WAL_HEADER_LEN > data.len() {
-        return true
+    ReplayScan {
+        records,
+        valid_bytes: offset,
+        last_seq: expected_seq - 1,
+        last_crc: prev_crc,
+        had_torn_tail,
     }
-    let payload_len: u64 = load_u32_le(data, offset + 8).to_u64()
-    let frame_end: u64 = offset + WAL_HEADER_LEN + payload_len + WAL_TRAILER_LEN
-    frame_end >= data.len()
 }

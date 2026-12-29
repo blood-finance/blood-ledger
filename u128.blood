@@ -74,7 +74,7 @@ pub fn U128.write_le_into(v: U128, mut out: std.bytes.Bytes) {
 }
 
 pub fn U128.read_le(data: [u8], offset: u64) -> U128 fails { Error } {
-    if offset + 16 > data.len() {
+    if offset > data.len() || data.len() - offset < 16 {
         fail Error.TruncatedWalFrame
     }
     let lo: u64 = load_u64_le(data, offset)
