@@ -1,0 +1,253 @@
+namespace blood_ledger
+
+// =============================================================================
+// 4. Exhaustive WAL v2 Encoder, Decoder, Header CRC-16, and Replay Scan Tests
+// =============================================================================
+
+priv fn forge_wal_frame(kind: u8, version: u8, seq: u64, prev_crc: u32, payload_len: u32, body: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(WAL_MAGIC)
+    out.push_byte(version)
+    out.push_byte(kind)
+    out.push_u16_le(0u16)
+    out.push_u64_le(seq)
+    out.push_u32_le(prev_crc)
+    out.push_u32_le(payload_len)
+    // Compute valid hdr_crc16 over the forged header so downstream validation guards are directly reached!
+    let hcrc: u16 = (crc32_ieee(out.view_range(0, WAL_HEADER_LEN)) & 0xFFFFu32).to_u16()
+    let hdst: [u8] = out.slice_mut(6, 8)
+    hdst[0] = (hcrc & 0xFFu16).to_u8()
+    hdst[1] = (hcrc >> 8).to_u8()
+    out.push_bytes(body)
+    let crc: u32 = crc32_ieee(out)
+    out.push_u32_le(crc)
+    out
+}
+
+test "WAL single-frame roundtrip for all 6 record kinds with multi-byte timestamps" {
+    // Use high-bit timestamps (> 2^56) so every byte lane of load_u64_le_wal is exercised!
+    let ts1: u64 = 0x0102_0304_0506_0708u64
+    let ts2: u64 = 0x0102_0304_0506_0709u64
+    let ts3: u64 = 0x0102_0304_0506_070Au64
+    let ts4: u64 = 0x0102_0304_0506_070Bu64
+    let ts5: u64 = 0x0102_0304_0506_070Cu64
+
+    let a1: Account = Account.new(U128.from_u64(1), 840u32, 10u16, AccountFlags.none(), ts1)
+    let a2: Account = Account.new(U128.from_u64(2), 840u32, 20u16, AccountFlags.none(), ts2)
+    let tx: Transfer = Transfer.new(U128.from_u64(10), U128.from_u64(1), U128.from_u64(2), U128.from_u64(500), 840u32, 1u16, ts3)
+
+    let wal: std.bytes.Bytes = std.bytes.Bytes.new()
+    let c1: u32 = encode_account_frame(a1, 1, 0u32, mut wal)?
+    let c2: u32 = encode_account_frame(a2, 2, c1, mut wal)?
+    let c3: u32 = encode_transfer_frame(tx, 3, c2, mut wal)?
+    let c4: u32 = encode_close_account_frame(U128.from_u64(2), ts4, 4, c3, mut wal)?
+    let c5: u32 = encode_expire_pending_frame(ts5, 5, c4, mut wal)?
+
+    let scan: ReplayScan = scan_wal(wal, false)?
+    assert scan.records.len() == 5
+    assert scan.last_seq == 5 && scan.last_crc == c5 && !scan.had_torn_tail && scan.valid_bytes == wal.len()
+
+    let l: Ledger = Ledger.new()
+    l.replay_records(scan.records)?
+    assert (l.get_account(U128.from_u64(2)) ?? fail Error.AccountNotFound).credits_posted == U128.from_u64(500)
+    assert (l.get_account(U128.from_u64(2)) ?? fail Error.AccountNotFound).flags.is_closed()
+    assert l.last_timestamp() == ts5
+}
+
+test "WAL encoder guards reject LINKED single frames, empty/oversized/open batches, and zero IDs/timestamps" {
+    let wal: std.bytes.Bytes = std.bytes.Bytes.new()
+    let a_ok: Account = Account.new(U128.from_u64(1), 1u32, 1u16, AccountFlags.none(), 1)
+    let a_link: Account = Account { flags: AccountFlags.from_bits(ACCOUNT_FLAG_LINKED), ..a_ok }
+    let t_ok: Transfer = Transfer.new(U128.from_u64(1), U128.from_u64(1), U128.from_u64(2), U128_ONE, 1u32, 1u16, 2)
+    let t_link: Transfer = Transfer { flags: TransferFlags.from_bits(TRANSFER_FLAG_LINKED), ..t_ok }
+
+    assert (try encode_account_frame(a_link, 1, 0u32, mut wal)) == .Err(Error.LinkedEventChainOpen)
+    assert (try encode_account_frame(Account { credits_posted: U128_ONE, ..a_ok }, 1, 0u32, mut wal)) == .Err(Error.InitialBalancesMustBeZero)
+    assert (try encode_transfer_frame(t_link, 1, 0u32, mut wal)) == .Err(Error.LinkedEventChainOpen)
+
+    let empty_a: Vec<Account> = []
+    let empty_t: Vec<Transfer> = []
+    assert (try encode_account_batch_frame(empty_a, 1, 0u32, mut wal)) == .Err(Error.CorruptWalFrame)
+    assert (try encode_transfer_batch_frame(empty_t, 1, 0u32, mut wal)) == .Err(Error.CorruptWalFrame)
+    assert (try encode_account_batch_frame([a_link], 1, 0u32, mut wal)) == .Err(Error.LinkedEventChainOpen)
+    assert (try encode_transfer_batch_frame([t_link], 1, 0u32, mut wal)) == .Err(Error.LinkedEventChainOpen)
+
+    // Exact WAL_MAX_BATCH_ITEMS succeeds, WAL_MAX_BATCH_ITEMS + 1 fails CorruptWalFrame!
+    let big_a: Vec<Account> = Vec.with_capacity(WAL_MAX_BATCH_ITEMS + 1)
+    for i in 0..WAL_MAX_BATCH_ITEMS {
+        big_a.push(Account.new(U128.from_u64(i + 1), 1u32, 1u16, AccountFlags.none(), i + 1))
+    }
+    let big_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = encode_account_batch_frame(big_a, 1, 0u32, mut big_buf)?
+    big_a.push(Account.new(U128.from_u64(WAL_MAX_BATCH_ITEMS + 1), 1u32, 1u16, AccountFlags.none(), WAL_MAX_BATCH_ITEMS + 1))
+    assert (try encode_account_batch_frame(big_a, 1, 0u32, mut wal)) == .Err(Error.CorruptWalFrame)
+
+    let big_t: Vec<Transfer> = Vec.with_capacity(WAL_MAX_BATCH_ITEMS + 1)
+    for i in 0..WAL_MAX_BATCH_ITEMS {
+        big_t.push(Transfer.new(U128.from_u64(i + 1), U128.from_u64(1), U128.from_u64(2), U128_ONE, 1u32, 1u16, i + 1))
+    }
+    let big_tbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = encode_transfer_batch_frame(big_t, 1, 0u32, mut big_tbuf)?
+    big_t.push(Transfer.new(U128.from_u64(WAL_MAX_BATCH_ITEMS + 1), U128.from_u64(1), U128.from_u64(2), U128_ONE, 1u32, 1u16, WAL_MAX_BATCH_ITEMS + 1))
+    assert (try encode_transfer_batch_frame(big_t, 1, 0u32, mut wal)) == .Err(Error.CorruptWalFrame)
+
+    assert (try encode_close_account_frame(U128_ZERO, 10, 1, 0u32, mut wal)) == .Err(Error.ZeroId)
+    assert (try encode_close_account_frame(U128_ONE, 0, 1, 0u32, mut wal)) == .Err(Error.ZeroTimestamp)
+    assert (try encode_expire_pending_frame(0, 1, 0u32, mut wal)) == .Err(Error.ZeroTimestamp)
+}
+
+test "WAL decode_frame checks offset/header truncation, each magic byte, version, and hdr_crc16" {
+    let wal: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = encode_expire_pending_frame(42, 1, 0u32, mut wal)?
+
+    // Offset bounds & partial header -> TruncatedWalFrame
+    assert (try decode_frame(wal, wal.len())) == .Err(Error.TruncatedWalFrame)
+    assert (try decode_frame(wal, wal.len() + 1)) == .Err(Error.TruncatedWalFrame)
+    assert (try decode_frame(wal.view_range(0, WAL_HEADER_LEN - 1), 0)) == .Err(Error.TruncatedWalFrame)
+    // Exact 24-byte valid header with 0 payload bytes -> TruncatedWalFrame (not CorruptWalFrame!)
+    assert (try decode_frame(wal.view_range(0, WAL_HEADER_LEN), 0)) == .Err(Error.TruncatedWalFrame)
+
+    // Corrupt EACH of the 4 magic bytes individually WITH valid recomputed hdr_crc16 & CRC-32 -> CorruptWalFrame!
+    // (Also catches 24-byte exact-header boundary `< WAL_HEADER_LEN` vs `<= WAL_HEADER_LEN`!)
+    for pos in 0..4 {
+        let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad.push_bytes(wal)
+        let b: [u8] = bad.slice_mut(pos, pos + 1)
+        b[0] = b[0] ^ 0xFFu8
+        // Recompute valid hdr_crc16 and full CRC-32 so ONLY the magic byte check catches it!
+        let hzero: [u8] = bad.slice_mut(6, 8)
+        hzero[0] = 0u8
+        hzero[1] = 0u8
+        let hcrc: u16 = (crc32_ieee(bad.view_range(0, WAL_HEADER_LEN)) & 0xFFFFu32).to_u16()
+        let hdst: [u8] = bad.slice_mut(6, 8)
+        hdst[0] = (hcrc & 0xFFu16).to_u8()
+        hdst[1] = (hcrc >> 8).to_u8()
+        let body_end: u64 = bad.len() - WAL_TRAILER_LEN
+        let crc: u32 = crc32_ieee(bad.view_range(0, body_end))
+        let cdst: [u8] = bad.slice_mut(body_end, bad.len())
+        cdst[0] = (crc & 0xFFu32).to_u8()
+        cdst[1] = ((crc >> 8) & 0xFFu32).to_u8()
+        cdst[2] = ((crc >> 16) & 0xFFu32).to_u8()
+        cdst[3] = ((crc >> 24) & 0xFFu32).to_u8()
+        assert (try decode_frame(bad, 0)) == .Err(Error.CorruptWalFrame)
+        assert (try decode_frame(bad.view_range(0, WAL_HEADER_LEN), 0)) == .Err(Error.CorruptWalFrame)
+    }
+
+    // UnsupportedWalVersion (v1 and v3)
+    let v1: std.bytes.Bytes = forge_wal_frame(WAL_KIND_EXPIRE_PENDING, 1u8, 1, 0u32, 8u32, b"12345678")
+    assert (try decode_frame(v1, 0)) == .Err(Error.UnsupportedWalVersion)
+    let v3: std.bytes.Bytes = forge_wal_frame(WAL_KIND_EXPIRE_PENDING, 3u8, 1, 0u32, 8u32, b"12345678")
+    assert (try decode_frame(v3, 0)) == .Err(Error.UnsupportedWalVersion)
+
+    // Corrupt hdr_crc16 (bytes 6..8) -> CorruptWalFrame even with valid payload
+    let bad_hcrc: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_hcrc.push_bytes(wal)
+    let hb: [u8] = bad_hcrc.slice_mut(6, 7)
+    hb[0] = hb[0] ^ 0x01u8
+    assert (try decode_frame(bad_hcrc, 0)) == .Err(Error.CorruptWalFrame)
+}
+
+test "WAL validate_kind_and_len rejects every malformed kind and payload_len even with forged hdr_crc16" {
+    let empty: [u8; 0] = []
+    // Fixed-length kinds with wrong payload_len
+    assert (try decode_frame(forge_wal_frame(WAL_KIND_ACCOUNT, WAL_VERSION, 1, 0u32, 31u32, empty), 0)) == .Err(Error.CorruptWalFrame)
+    assert (try decode_frame(forge_wal_frame(WAL_KIND_TRANSFER, WAL_VERSION, 1, 0u32, 103u32, empty), 0)) == .Err(Error.CorruptWalFrame)
+    assert (try decode_frame(forge_wal_frame(WAL_KIND_CLOSE_ACCOUNT, WAL_VERSION, 1, 0u32, 23u32, empty), 0)) == .Err(Error.CorruptWalFrame)
+    assert (try decode_frame(forge_wal_frame(WAL_KIND_EXPIRE_PENDING, WAL_VERSION, 1, 0u32, 7u32, empty), 0)) == .Err(Error.CorruptWalFrame)
+    // Unknown kind
+    assert (try decode_frame(forge_wal_frame(99u8, WAL_VERSION, 1, 0u32, 8u32, empty), 0)) == .Err(Error.CorruptWalFrame)
+
+    // Account batch: header-only 24B slices (including payload_len == 4 where body == 0 so modulo check alone wouldn't catch it!)
+    assert (try decode_frame(forge_wal_frame(WAL_KIND_ACCOUNT_BATCH, WAL_VERSION, 1, 0u32, 4u32, empty).view_range(0, WAL_HEADER_LEN), 0)) == .Err(Error.CorruptWalFrame)
+    assert (try decode_frame(forge_wal_frame(WAL_KIND_ACCOUNT_BATCH, WAL_VERSION, 1, 0u32, 35u32, empty).view_range(0, WAL_HEADER_LEN), 0)) == .Err(Error.CorruptWalFrame)
+    assert (try decode_frame(forge_wal_frame(WAL_KIND_ACCOUNT_BATCH, WAL_VERSION, 1, 0u32, 37u32, empty).view_range(0, WAL_HEADER_LEN), 0)) == .Err(Error.CorruptWalFrame)
+    let over_a_len: u32 = (4 + (WAL_MAX_BATCH_ITEMS + 1) * WAL_ACCOUNT_PAYLOAD_LEN).to_u32()
+    assert (try decode_frame(forge_wal_frame(WAL_KIND_ACCOUNT_BATCH, WAL_VERSION, 1, 0u32, over_a_len, empty).view_range(0, WAL_HEADER_LEN), 0)) == .Err(Error.CorruptWalFrame)
+    let exact_max_a_len: u32 = (4 + WAL_MAX_BATCH_ITEMS * WAL_ACCOUNT_PAYLOAD_LEN).to_u32()
+    // Valid exact max length with empty body (no count bytes) reaches TruncatedWalFrame, NOT CorruptWalFrame!
+    assert (try decode_frame(forge_wal_frame(WAL_KIND_ACCOUNT_BATCH, WAL_VERSION, 1, 0u32, exact_max_a_len, empty).view_range(0, WAL_HEADER_LEN), 0)) == .Err(Error.TruncatedWalFrame)
+    assert (try decode_frame(forge_wal_frame(WAL_KIND_ACCOUNT_BATCH, WAL_VERSION, 1, 0u32, 36u32, empty).view_range(0, WAL_HEADER_LEN), 0)) == .Err(Error.TruncatedWalFrame)
+
+    // Transfer batch: header-only 24B slices (including payload_len == 4 where body == 0!)
+    assert (try decode_frame(forge_wal_frame(WAL_KIND_TRANSFER_BATCH, WAL_VERSION, 1, 0u32, 4u32, empty).view_range(0, WAL_HEADER_LEN), 0)) == .Err(Error.CorruptWalFrame)
+    assert (try decode_frame(forge_wal_frame(WAL_KIND_TRANSFER_BATCH, WAL_VERSION, 1, 0u32, 107u32, empty).view_range(0, WAL_HEADER_LEN), 0)) == .Err(Error.CorruptWalFrame)
+    assert (try decode_frame(forge_wal_frame(WAL_KIND_TRANSFER_BATCH, WAL_VERSION, 1, 0u32, 109u32, empty).view_range(0, WAL_HEADER_LEN), 0)) == .Err(Error.CorruptWalFrame)
+    let over_t_len: u32 = (4 + (WAL_MAX_BATCH_ITEMS + 1) * WAL_TRANSFER_PAYLOAD_LEN).to_u32()
+    assert (try decode_frame(forge_wal_frame(WAL_KIND_TRANSFER_BATCH, WAL_VERSION, 1, 0u32, over_t_len, empty).view_range(0, WAL_HEADER_LEN), 0)) == .Err(Error.CorruptWalFrame)
+    let exact_max_t_len: u32 = (4 + WAL_MAX_BATCH_ITEMS * WAL_TRANSFER_PAYLOAD_LEN).to_u32()
+    assert (try decode_frame(forge_wal_frame(WAL_KIND_TRANSFER_BATCH, WAL_VERSION, 1, 0u32, exact_max_t_len, empty).view_range(0, WAL_HEADER_LEN), 0)) == .Err(Error.TruncatedWalFrame)
+    assert (try decode_frame(forge_wal_frame(WAL_KIND_TRANSFER_BATCH, WAL_VERSION, 1, 0u32, 108u32, empty).view_range(0, WAL_HEADER_LEN), 0)) == .Err(Error.TruncatedWalFrame)
+}
+
+test "WAL embedded batch count check triggers at exact rem_after_hdr == 4 for both zero and mismatched counts" {
+    // Account batch with valid 36B payload_len (1 account) truncated right after the 4-byte count (total 28B = hdr + 4)
+    let zero_cnt: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let bad_cnt: [u8; 4] = [2u8, 0u8, 0u8, 0u8]
+    let good_cnt: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+
+    let fa_zero: std.bytes.Bytes = forge_wal_frame(WAL_KIND_ACCOUNT_BATCH, WAL_VERSION, 1, 0u32, 36u32, zero_cnt)
+    assert (try decode_frame(fa_zero.view_range(0, WAL_HEADER_LEN + 4), 0)) == .Err(Error.CorruptWalFrame)
+    let fa_bad: std.bytes.Bytes = forge_wal_frame(WAL_KIND_ACCOUNT_BATCH, WAL_VERSION, 1, 0u32, 36u32, bad_cnt)
+    assert (try decode_frame(fa_bad.view_range(0, WAL_HEADER_LEN + 4), 0)) == .Err(Error.CorruptWalFrame)
+    let fa_good: std.bytes.Bytes = forge_wal_frame(WAL_KIND_ACCOUNT_BATCH, WAL_VERSION, 1, 0u32, 36u32, good_cnt)
+    assert (try decode_frame(fa_good.view_range(0, WAL_HEADER_LEN + 4), 0)) == .Err(Error.TruncatedWalFrame)
+
+    // Transfer batch with valid 108B payload_len (1 transfer) truncated right after the 4-byte count
+    let ft_zero: std.bytes.Bytes = forge_wal_frame(WAL_KIND_TRANSFER_BATCH, WAL_VERSION, 1, 0u32, 108u32, zero_cnt)
+    assert (try decode_frame(ft_zero.view_range(0, WAL_HEADER_LEN + 4), 0)) == .Err(Error.CorruptWalFrame)
+    let ft_bad: std.bytes.Bytes = forge_wal_frame(WAL_KIND_TRANSFER_BATCH, WAL_VERSION, 1, 0u32, 108u32, bad_cnt)
+    assert (try decode_frame(ft_bad.view_range(0, WAL_HEADER_LEN + 4), 0)) == .Err(Error.CorruptWalFrame)
+    let ft_good: std.bytes.Bytes = forge_wal_frame(WAL_KIND_TRANSFER_BATCH, WAL_VERSION, 1, 0u32, 108u32, good_cnt)
+    assert (try decode_frame(ft_good.view_range(0, WAL_HEADER_LEN + 4), 0)) == .Err(Error.TruncatedWalFrame)
+}
+
+test "scan_wal enforces strict seq and prev_crc chaining, torn-tail modes, and replay_records batch error propagation" {
+    let a1: Account = Account.new(U128.from_u64(1), 1u32, 1u16, AccountFlags.none(), 1)
+    let a2: Account = Account.new(U128.from_u64(2), 1u32, 1u16, AccountFlags.none(), 2)
+
+    // 1. Broken sequence number with valid prev_crc -> InvalidWalSequence
+    let bad_seq: std.bytes.Bytes = std.bytes.Bytes.new()
+    let c1: u32 = encode_account_frame(a1, 1, 0u32, mut bad_seq)?
+    let _ = encode_account_frame(a2, 3, c1, mut bad_seq)?
+    assert (try scan_wal(bad_seq, false)) == .Err(Error.InvalidWalSequence)
+    assert (try scan_wal(bad_seq, true)) == .Err(Error.InvalidWalSequence)
+
+    // 2. Broken prev_crc with valid sequence number -> InvalidWalSequence
+    let bad_prev: std.bytes.Bytes = std.bytes.Bytes.new()
+    let c1b: u32 = encode_account_frame(a1, 1, 0u32, mut bad_prev)?
+    let _ = encode_account_frame(a2, 2, c1b ^ 1u32, mut bad_prev)?
+    assert (try scan_wal(bad_prev, false)) == .Err(Error.InvalidWalSequence)
+    assert (try scan_wal(bad_prev, true)) == .Err(Error.InvalidWalSequence)
+
+    // 3. Truncated tail: fails when allow_torn_tail=false, heals when true
+    let good_wal: std.bytes.Bytes = std.bytes.Bytes.new()
+    let g1: u32 = encode_account_frame(a1, 1, 0u32, mut good_wal)?
+    let _ = encode_account_frame(a2, 2, g1, mut good_wal)?
+    assert (try scan_wal(good_wal.view_range(0, good_wal.len() - 3), false)) == .Err(Error.TruncatedWalFrame)
+    let healed: ReplayScan = scan_wal(good_wal.view_range(0, good_wal.len() - 3), true)?
+    assert healed.had_torn_tail && healed.records.len() == 1 && healed.last_seq == 1
+
+    // 4. All-zero tail: fails CorruptWalFrame when allow_torn_tail=false, heals when true
+    let zero_tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    zero_tail.push_bytes(good_wal)
+    for _ in 0..32 { zero_tail.push_byte(0u8) }
+    assert (try scan_wal(zero_tail, false)) == .Err(Error.CorruptWalFrame)
+    let zhealed: ReplayScan = scan_wal(zero_tail, true)?
+    assert zhealed.had_torn_tail && zhealed.records.len() == 2 && zhealed.valid_bytes == good_wal.len()
+
+    // 5. Complete frame with flipped payload byte -> InvalidWalChecksum even with allow_torn_tail=true
+    let flipped: std.bytes.Bytes = std.bytes.Bytes.new()
+    flipped.push_bytes(good_wal)
+    let fb: [u8] = flipped.slice_mut(good_wal.len() - 8, good_wal.len() - 7)
+    fb[0] = fb[0] ^ 0x01u8
+    assert (try scan_wal(flipped, true)) == .Err(Error.InvalidWalChecksum)
+
+    // 6. replay_records propagates errors from CreateAccountBatch and PostTransferBatch
+    let l: Ledger = Ledger.new()
+    let bad_acct_batch: WalRecord = WalRecord.CreateAccountBatch([Account { ledger: 0u32, ..a1 }])
+    assert (try l.replay_records([bad_acct_batch])) == .Err(Error.ZeroLedger)
+    let bad_tx_batch: WalRecord = WalRecord.PostTransferBatch([
+        Transfer.new(U128.from_u64(1), U128.from_u64(1), U128.from_u64(2), U128_ONE, 1u32, 1u16, 10),
+    ])
+    assert (try l.replay_records([bad_tx_batch])) == .Err(Error.AccountNotFound)
+}

@@ -362,9 +362,6 @@ pub fn decode_frame(data: [u8], offset: u64) -> DecodedFrame fails { Error } {
     }
     if kind == WAL_KIND_ACCOUNT_BATCH {
         let count: u64 = load_u32_le(data, body_start).to_u64()
-        if count == 0 || 4 + count * WAL_ACCOUNT_PAYLOAD_LEN != payload_len {
-            fail Error.CorruptWalFrame
-        }
         let accts: Vec<Account> = Vec.with_capacity(count)
         for i in 0..count {
             accts.push(decode_account_body(data, body_start + 4 + i * WAL_ACCOUNT_PAYLOAD_LEN)?)
@@ -373,9 +370,6 @@ pub fn decode_frame(data: [u8], offset: u64) -> DecodedFrame fails { Error } {
     }
     if kind == WAL_KIND_TRANSFER_BATCH {
         let count: u64 = load_u32_le(data, body_start).to_u64()
-        if count == 0 || 4 + count * WAL_TRANSFER_PAYLOAD_LEN != payload_len {
-            fail Error.CorruptWalFrame
-        }
         let txs: Vec<Transfer> = Vec.with_capacity(count)
         for i in 0..count {
             txs.push(decode_transfer_body(data, body_start + 4 + i * WAL_TRANSFER_PAYLOAD_LEN)?)
@@ -395,7 +389,6 @@ pub fn decode_frame(data: [u8], offset: u64) -> DecodedFrame fails { Error } {
 }
 
 priv fn is_all_zero_tail(data: [u8], offset: u64) -> bool {
-    if offset >= data.len() { return false }
     for i in offset..data.len() {
         if data[i] != 0u8 { return false }
     }
