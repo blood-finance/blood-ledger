@@ -34,7 +34,7 @@ If any function or transitive dependency attempts to touch `.Net`, `.Fs`, `.Cloc
 ## Install
 
 ```sh
-blood pkg add github:blood-finance/blood-ledger@v0.1.0
+blood pkg add github:blood-finance/blood-ledger@v0.1.0 --name blood_ledger
 ```
 
 ## Quick Example
