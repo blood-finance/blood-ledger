@@ -6,6 +6,17 @@
 
 Inspired by TigerBeetle's accounting model (unaffiliated), the library declares **`caps: []`** in `package.blood` and uses zero production `needs { ... }` host services — keeping the accounting kernel explicitly isolated from `.Net`, `.Fs`, `.Clock`, `.Env`, and `.Process` host access.
 
+## Verification & Performance Scorecard
+
+| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| :--- | :--- |
+| **Capability Isolation** | `caps: []` · zero production `needs {}` host services |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 29/29 VM & `-O3` · `--guard=underflow` · `--asan` *(note: `--ubsan` also passes, instruments C/ObjC only)* |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (1,413 edges observed) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **92.99%** (292/314 killed, **0 unviable**, 0 timeouts) |
+| **Differential Oracle** | **100/100** native `-O3` randomized oracle sweeps with full WAL replay parity |
+| **Native `-O3` Speed** | `post_batch_100`: **9.85 µs** (vs. Rust `-O3` 5.48 µs, Python 20.5 µs) · `wal_roundtrip_100`: **59.0 µs** (vs. Rust `-O3` 52.3 µs — **1.13x Rust**, 3.5x faster than Python) — see [bench/compare](bench/compare/README.md) |
+
 ## Why Blood for a Financial Ledger?
 
 In most languages, *"this accounting engine takes no ambient I/O"* is a convention you hope nobody accidentally breaks in a PR. In Blood, ambient host capabilities are declared in the manifest:
