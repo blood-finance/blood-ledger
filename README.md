@@ -90,6 +90,25 @@ pub fn run_hold_and_rollback_demo() -> blood_ledger.U128 fails { blood_ledger.Er
 blood pkg add github:blood-finance/blood-ledger@v0.1.0 --name blood_ledger
 ```
 
+Or pin directly in `package.blood` with zero ambient capabilities:
+
+```blood
+deps: [
+    Dep {
+        name: "blood_ledger"
+        source: .Git {
+            url: "https://github.com/blood-finance/blood-ledger"
+            tag: "v0.1.0"
+        }
+        caps: []
+    }
+]
+```
+
+```sh
+blood pkg lock && blood map blood_ledger
+```
+
 > Star `blood-ledger` if you want a zero-capability double-entry kernel with atomic linked chains and CRC-chained WAL recovery in Blood.
 
 ## Verification & Performance Scorecard
@@ -160,7 +179,7 @@ blood bench --samples 15 --min-ms 150
 
 ## Contributing & Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+See [AGENTS.md](AGENTS.md) (for coding agents & fast repo orientation), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md).
 
 ## License
 
